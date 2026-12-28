@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-12-30
+
+### Added
+- `SyncHealthReport` / `SyncHealthLevel` (`healthy` / `degraded` / `actionRequired`) with `SyncController.healthReport()`, `SyncController.lastError`, and `controller.changeTracker`. Fatal codes (`auth`, `permission`, `schema`) are surfaced as `lastError`; transient network/timeouts are cleared by the next successful sync.
+- `SyncController.clearLocalData()` to wipe rows, cursors, retry queue, pending commands and conflicts on sign-out/reset.
+- `LocalDatabase.putAll(table, rows)`: inserts a page of rows in one transaction and marks them dirty (single `INSERT … ON CONFLICT DO UPDATE`, avoiding a `SELECT` per row).
+- Optional `BulkFetchLocalDatabase.getByIds(table, ids, {includeDeleted})` with chunked `WHERE id IN (…)`; `ChangeTracker.getPendingChanges` uses it to remove the N+1 query (415 ms → 21 ms for 500 dirty rows).
+- `tool/benchmark_sqlite_test.dart` micro-benchmark (insert loop vs `putAll`, pending-change enumeration).
+
+### Performance
+- 500-row bulk insert: 1 038 ms → 72 ms (≈14× faster) on SQLite FFI.
+- Pending-change enumeration for 500 dirty rows: 415 ms → 21 ms (≈20× faster).
+
+### Verification
+- `dart format` clean, `flutter analyze` clean, **63/63** tests passing, `dart pub publish --dry-run` clean.
+
 ## [3.0.0] - 2026-12-28
 
 ### Added

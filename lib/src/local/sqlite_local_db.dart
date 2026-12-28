@@ -16,7 +16,7 @@ import 'package:sqflite/sqflite.dart' as sqflite;
 /// Supports a pluggable `DatabaseFactory` and explicit `databasePath` for desktop and
 /// web deployments, schema migrations, indexed change tracking, and durable
 /// storage of sync metadata and the retry queue.
-class SQLiteLocalDatabase implements LocalDatabase {
+class SQLiteLocalDatabase implements BulkFetchLocalDatabase {
   /// Creates a SQLite-backed local database.
   SQLiteLocalDatabase({
     required this.databaseName,
@@ -256,6 +256,34 @@ class SQLiteLocalDatabase implements LocalDatabase {
   }
 
   @override
+  Future<List<Map<String, dynamic>>> getByIds(
+    String tableName,
+    List<String> ids, {
+    bool includeDeleted = false,
+  }) async {
+    final table = SqlIdentifier.validate(tableName, label: 'tableName');
+    if (ids.isEmpty) return const <Map<String, dynamic>>[];
+    // Chunk the IN list to stay well under SQLite's variable limit (999 in
+    // older builds, 32766 in newer ones).
+    const chunkSize = 400;
+    final results = <Map<String, dynamic>>[];
+    final db = _requireDb;
+    for (var i = 0; i < ids.length; i += chunkSize) {
+      final chunk = ids.sublist(
+        i,
+        i + chunkSize > ids.length ? ids.length : i + chunkSize,
+      );
+      final placeholders = List.filled(chunk.length, '?').join(', ');
+      final where = includeDeleted
+          ? 'id IN ($placeholders)'
+          : 'id IN ($placeholders) AND deleted_at IS NULL';
+      final rows = await db.query(table, where: where, whereArgs: chunk);
+      results.addAll(rows);
+    }
+    return results;
+  }
+
+  @override
   Future<String> insert(
     String tableName,
     Map<String, dynamic> data, {
@@ -289,6 +317,56 @@ class SQLiteLocalDatabase implements LocalDatabase {
       );
     });
     return id;
+  }
+
+  /// Inserts or replaces many rows in a single transaction.
+  ///
+  /// Far faster than calling [insert] in a loop (one commit instead of N),
+  /// and useful for bulk imports, restoring backups, or seeding data. Each
+  /// row is marked dirty so the next sync uploads it. Returns the row ids in
+  /// input order.
+  @override
+  Future<List<String>> putAll(
+    String tableName,
+    List<Map<String, dynamic>> rows,
+  ) async {
+    final table = SqlIdentifier.validate(tableName, label: 'tableName');
+    if (rows.isEmpty) return const <String>[];
+    final ids = <String>[];
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _requireDb.transaction((tx) async {
+      final batch = tx.batch();
+      for (final data in rows) {
+        final id = data['id']?.toString() ?? _generateId();
+        final updatedAtMs = now;
+        final row = _sanitizeRow(data)
+          ..['id'] = id
+          ..['updated_at'] = updatedAtMs
+          ..['deleted_at'] = null;
+        batch
+          ..insert(
+            table,
+            row,
+            conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
+          )
+          ..rawInsert(
+            '''
+          INSERT INTO $_syncRecordsTable (
+            table_name, local_id, remote_id, local_updated_at,
+            remote_updated_at, is_deleted, is_dirty, last_error, created_at
+          ) VALUES (?, ?, NULL, ?, NULL, 0, 1, NULL, ?)
+          ON CONFLICT(table_name, local_id) DO UPDATE SET
+            is_deleted = 0,
+            is_dirty = 1,
+            last_error = NULL
+          ''',
+            [table, id, updatedAtMs, now],
+          );
+        ids.add(id);
+      }
+      await batch.commit(noResult: true);
+    });
+    return ids;
   }
 
   @override
@@ -561,35 +639,24 @@ class SQLiteLocalDatabase implements LocalDatabase {
     required int updatedAtMs,
     bool isDeleted = false,
   }) async {
+    // Single-statement upsert: a local write previously cost a SELECT plus an
+    // INSERT/UPDATE. On conflict we only flip the dirty/deleted flags and
+    // intentionally keep `local_updated_at` (the last applied remote base
+    // timestamp) so genuine remote conflicts are not hidden.
     final now = DateTime.now().millisecondsSinceEpoch;
-    final existing = await tx.query(
-      _syncRecordsTable,
-      where: 'table_name = ? AND local_id = ?',
-      whereArgs: [table, id],
-      limit: 1,
+    await tx.rawInsert(
+      '''
+      INSERT INTO $_syncRecordsTable (
+        table_name, local_id, remote_id, local_updated_at, remote_updated_at,
+        is_deleted, is_dirty, last_error, created_at
+      ) VALUES (?, ?, NULL, ?, NULL, ?, 1, NULL, ?)
+      ON CONFLICT(table_name, local_id) DO UPDATE SET
+        is_deleted = excluded.is_deleted,
+        is_dirty = 1,
+        last_error = NULL
+      ''',
+      [table, id, updatedAtMs, if (isDeleted) 1 else 0, now],
     );
-    if (existing.isEmpty) {
-      await tx.insert(_syncRecordsTable, {
-        'table_name': table,
-        'local_id': id,
-        'remote_id': null,
-        'local_updated_at': updatedAtMs,
-        'remote_updated_at': null,
-        'is_deleted': isDeleted ? 1 : 0,
-        'is_dirty': 1,
-        'last_error': null,
-        'created_at': now,
-      });
-    } else {
-      // local_updated_at intentionally keeps the base (last applied remote)
-      // timestamp; overwriting it here would hide genuine remote conflicts.
-      await tx.update(
-        _syncRecordsTable,
-        {'is_deleted': isDeleted ? 1 : 0, 'is_dirty': 1, 'last_error': null},
-        where: 'table_name = ? AND local_id = ?',
-        whereArgs: [table, id],
-      );
-    }
   }
 
   Map<String, dynamic> _syncRecordToMap(SyncRecord record) => {

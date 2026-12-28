@@ -20,14 +20,26 @@ class ChangeTracker {
     DateTime? lastSyncTime,
   ]) async {
     final records = await _localDb.getAllSyncRecords(tableName);
+    final dirty = records.where((r) => r.needsSync).toList();
+    if (dirty.isEmpty) return <Map<String, dynamic>>[];
+
+    // Bulk path: one (or a few) batched queries instead of N per-row lookups.
+    // This turns change enumeration from O(N) round-trips into O(1).
+    final db = _localDb;
+    final rowsById = <String, Map<String, dynamic>>{};
+    if (db is BulkFetchLocalDatabase) {
+      final ids = [for (final record in dirty) record.localId];
+      final rows = await db.getByIds(tableName, ids, includeDeleted: true);
+      for (final row in rows) {
+        rowsById[row['id'].toString()] = row;
+      }
+    }
+
     final pending = <Map<String, dynamic>>[];
-    for (final record in records) {
-      if (!record.needsSync) continue;
-      final row = await _localDb.getById(
-        tableName,
-        record.localId,
-        includeDeleted: true,
-      );
+    for (final record in dirty) {
+      final row = db is BulkFetchLocalDatabase
+          ? rowsById[record.localId]
+          : await db.getById(tableName, record.localId, includeDeleted: true);
       if (row == null) {
         if (record.isDeleted) {
           pending.add({

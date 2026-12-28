@@ -54,6 +54,15 @@ abstract interface class LocalDatabase {
     bool preserveTimestamps = false,
   });
 
+  /// Inserts or replaces many rows of [tableName] efficiently.
+  ///
+  /// Implementations should batch the work inside a single transaction and
+  /// mark every row dirty for upload. Returns the row ids in input order.
+  Future<List<String>> putAll(
+    String tableName,
+    List<Map<String, dynamic>> rows,
+  );
+
   /// Updates a row by primary key and returns the number of affected rows.
   Future<int> update(
     String tableName,
@@ -126,4 +135,21 @@ abstract interface class LocalDatabase {
 
   /// Deletes a durable queued operation by id.
   Future<void> deleteOperation(String id);
+}
+
+/// Optional [LocalDatabase] capability for fetching many rows by primary key in
+/// a single query, avoiding N+1 per-row lookups during change enumeration.
+// Optional capability interface, intentionally focused.
+// ignore: one_member_abstracts
+abstract interface class BulkFetchLocalDatabase implements LocalDatabase {
+  /// Returns every row whose `id` is in [ids], including soft-deleted rows.
+  ///
+  /// Rows that do not exist are simply absent from the result. Implementations
+  /// should fetch in batches (for example `WHERE id IN (?, ?, ...)`) to keep
+  /// the number of round-trips independent of the row count.
+  Future<List<Map<String, dynamic>>> getByIds(
+    String tableName,
+    List<String> ids, {
+    bool includeDeleted = false,
+  });
 }

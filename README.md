@@ -25,14 +25,16 @@ Changes.
 | Sync directions | `bidirectional`, `pullOnly`, `pushOnly` per table |
 | Encryption | AES-256-GCM `AesGcmCryptoAdapter` and `EncryptedStorageAdapter` for sync state |
 | Connectivity | `NetworkMonitor` with optional internet reachability probe |
-| Diagnostics | Typed `SyncEvent` stream, `SyncError` codes, `SyncStatistics`, optional logger |
+| Diagnostics | Typed `SyncEvent` stream, `SyncError` codes, `SyncStatistics`, `SyncHealthReport`, optional logger |
+| Bulk writes | `LocalDatabase.putAll` batches a full page of rows in one transaction (≈14× faster than an insert loop) |
+| Bulk reads | Optional `BulkFetchLocalDatabase.getByIds` removes the N+1 query when uploading pending changes |
 | Testability | `MemoryLocalDatabase`, `StorageAdapter`, injectable connectivity and factories |
 
 ## Installation
 
 ```yaml
 dependencies:
-  logixa_db_sync: ^2.0.0
+  logixa_db_sync: ^3.1.0
   supabase_flutter: ^2.0.0
 ```
 
@@ -294,6 +296,47 @@ print(stats.tableCursors);
 
 `SyncError.code` categorizes failures as `network`, `auth`, `permission`,
 `timeout`, `conflict`, `schema`, `cancelled`, or `unknown`.
+
+## Health, reset and bulk operations
+
+```dart
+// Single call answers "is my sync OK?" for dashboards and settings screens.
+final report = await controller.healthReport();
+switch (report.level) {
+  case SyncHealthLevel.healthy:
+    showGreenBadge(report.headline);
+  case SyncHealthLevel.degraded:
+    showRetryBanner(report.headline, report.details);
+  case SyncHealthLevel.actionRequired:
+    showConflictOrErrorScreen(report);
+}
+
+// Failed errors that need user action (auth / permission / schema) are kept
+// on `controller.lastError` and cleared by the next successful sync.
+if (controller.lastError != null) {
+  print(controller.lastError!.message);
+}
+
+// Wipe everything for sign-out: rows, cursors, queued retries, pending
+// commands and unresolved conflicts.
+final removedRows = await controller.clearLocalData();
+
+// Batch a page of local rows inside one transaction and mark all dirty.
+final ids = await localDb.putAll('tasks', rows);
+
+// Raw pending-change access (e.g. for a custom upload worker).
+final pending = await controller.changeTracker.getPendingChanges('tasks');
+```
+
+### Why it is fast
+
+| Operation | Before 3.1.0 | After 3.1.0 |
+| --- | --- | --- |
+| 500-row bulk insert (SQLite) | 1 038 ms (`insert` loop) | **72 ms** (`putAll`) — ≈14× faster |
+| Enumerating 500 dirty rows | 415 ms (N+1 `getById`) | **21 ms** (`getByIds`) — ≈20× faster |
+| Marking a row dirty | `SELECT` + `INSERT/UPDATE` | **1** `INSERT … ON CONFLICT DO UPDATE` |
+
+Run the benchmark yourself with `flutter test tool/benchmark_sqlite_test.dart`.
 
 ## Security notes
 

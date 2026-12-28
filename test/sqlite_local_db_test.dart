@@ -265,4 +265,103 @@ void main() {
     );
     expect(networkError.code, SyncErrorCode.network);
   });
+
+  test(
+    'putAll inserts a batch of rows atomically and marks them dirty',
+    () async {
+      final db = await openDatabase();
+      addTearDown(db.close);
+
+      final rows = [
+        for (var i = 0; i < 50; i++)
+          {'id': 'row_$i', 'title': 'Row $i', 'done': 0},
+      ];
+      final ids = await db.putAll('tasks', rows);
+
+      expect(ids, hasLength(50));
+      expect(ids.first, 'row_0');
+      expect(ids.last, 'row_49');
+      final all = await db.getAll('tasks');
+      expect(all, hasLength(50));
+      expect(all.map((r) => r['title']), contains('Row 25'));
+
+      // Every row is marked dirty so the next sync uploads it.
+      final records = await db.getAllSyncRecords('tasks');
+      expect(records, hasLength(50));
+      expect(records.every((r) => r.isDirty), isTrue);
+
+      // Re-running putAll replaces rows (no duplicates) and stays dirty.
+      await db.putAll('tasks', [
+        {'id': 'row_0', 'title': 'Updated', 'done': 1},
+      ]);
+      expect(await db.getAll('tasks'), hasLength(50));
+      expect((await db.getById('tasks', 'row_0'))!['title'], 'Updated');
+    },
+  );
+
+  test('putAll on MemoryLocalDatabase mirrors SQLite semantics', () async {
+    final db = MemoryLocalDatabase();
+    await db.open();
+    await db.createTable('tasks', const ['title TEXT']);
+    addTearDown(db.close);
+
+    final ids = await db.putAll('tasks', [
+      {'id': 'm1', 'title': 'One'},
+      {'id': 'm2', 'title': 'Two'},
+    ]);
+    expect(ids, ['m1', 'm2']);
+    expect((await db.getAll('tasks')).length, 2);
+    expect((await db.getSyncRecord('tasks', 'm1'))!.isDirty, isTrue);
+
+    await db.putAll('tasks', [
+      {'id': 'm1', 'title': 'One again'},
+    ]);
+    expect((await db.getAll('tasks')).length, 2);
+    expect((await db.getById('tasks', 'm1'))!['title'], 'One again');
+  });
+
+  test('getByIds fetches in chunks and honours includeDeleted', () async {
+    final db = await openDatabase();
+    addTearDown(db.close);
+
+    // 900 rows spans three internal chunks (the implementation chunks at 400).
+    await db.putAll('tasks', [
+      for (var i = 0; i < 900; i++) {'id': 'b_$i', 'title': 'Row $i'},
+    ]);
+    final ids = [for (var i = 0; i < 900; i++) 'b_$i'];
+
+    final fetched = await db.getByIds('tasks', ids);
+    expect(fetched, hasLength(900));
+    expect(fetched.map((r) => r['id']), containsAll(['b_0', 'b_899']));
+
+    // Deleted rows are hidden by default and visible with includeDeleted.
+    await db.softDelete('tasks', 'b_5');
+    expect(await db.getByIds('tasks', ['b_5']), isEmpty);
+    expect(
+      await db.getByIds('tasks', ['b_5'], includeDeleted: true),
+      hasLength(1),
+    );
+
+    // Unknown ids are simply skipped.
+    expect(await db.getByIds('tasks', ['missing']), isEmpty);
+  });
+
+  test('getByIds on MemoryLocalDatabase mirrors SQLite semantics', () async {
+    final db = MemoryLocalDatabase();
+    await db.open();
+    await db.createTable('tasks', const ['title TEXT']);
+    addTearDown(db.close);
+
+    await db.putAll('tasks', [
+      {'id': 'm1', 'title': 'One'},
+      {'id': 'm2', 'title': 'Two'},
+    ]);
+    await db.softDelete('tasks', 'm2');
+
+    expect(await db.getByIds('tasks', ['m1', 'm2']), hasLength(1));
+    expect(
+      await db.getByIds('tasks', ['m1', 'm2'], includeDeleted: true),
+      hasLength(2),
+    );
+  });
 }

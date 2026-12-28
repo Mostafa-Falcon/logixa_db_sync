@@ -302,6 +302,171 @@ void main() {
         await connectivity.close();
       },
     );
+
+    test(
+      'healthReport classifies healthy, degraded and action states',
+      () async {
+        final (
+          controller,
+          local,
+          remote,
+          connectivity,
+        ) = await _setupController(
+          config: SyncConfig.forTables(
+            const ['tasks'],
+            autoSyncOnConnectivity: false,
+            realtimeEnabled: false,
+            tableConfigs: const {
+              'tasks': TableSyncConfig(
+                conflictResolution: ConflictResolution.manual,
+              ),
+            },
+          ),
+        );
+        addTearDown(() async {
+          await controller.dispose();
+          await connectivity.close();
+        });
+
+        // Empty table, nothing pending → healthy after a clean pass.
+        await controller.sync();
+        expect(controller.status, SyncStatus.success);
+        final healthy = await controller.healthReport();
+        expect(healthy.level, SyncHealthLevel.healthy);
+        expect(healthy.isHealthy, isTrue);
+        expect(healthy.totalPending, 0);
+
+        // Conflict requiring a manual decision → actionRequired.
+        final past = DateTime.now().millisecondsSinceEpoch - 60000;
+        remote.putRemote('tasks', {
+          'id': 'x',
+          'title': 'Base',
+        }, timestampMs: past);
+        await controller.sync();
+        await local.update('tasks', 'x', const {'title': 'Local edited'});
+        remote.putRemote('tasks', {'id': 'x', 'title': 'Remote edited'});
+        await controller.sync();
+        expect(controller.pendingConflicts, isNotEmpty);
+        final action = await controller.healthReport();
+        expect(action.level, SyncHealthLevel.actionRequired);
+        expect(action.needsAction, isTrue);
+
+        // Resolve the conflict, then a dirty local row reports degraded.
+        await controller.resolveConflict(
+          controller.pendingConflicts.first,
+          ConflictResolution.serverWins,
+        );
+        await local.insert('tasks', const {'id': 'h1', 'title': 'Pending'});
+        final degraded = await controller.healthReport();
+        expect(degraded.level, SyncHealthLevel.degraded);
+        expect(degraded.totalPending, 1);
+        expect(
+          degraded.details.any((d) => d.contains('pending upload')),
+          isTrue,
+        );
+      },
+    );
+
+    test('clearLocalData wipes rows, cursors, queues and conflicts', () async {
+      final (controller, local, remote, connectivity) =
+          await _setupController();
+      addTearDown(() async {
+        await controller.dispose();
+        await connectivity.close();
+      });
+
+      remote.putRemote('tasks', {'id': 'r1', 'title': 'Remote'});
+      await local.insert('tasks', const {'id': 'l1', 'title': 'Local'});
+      await controller.sync();
+      expect(await local.getAll('tasks'), isNotEmpty);
+
+      final removed = await controller.clearLocalData();
+      expect(removed, greaterThanOrEqualTo(1));
+      expect(await local.getAll('tasks'), isEmpty);
+      expect(controller.engine.tableCursors, isEmpty);
+      expect(controller.pendingConflicts, isEmpty);
+      expect(controller.lastSyncTime, isNull);
+      final stats = await controller.statistics();
+      expect(stats.queueLength, 0);
+      expect(stats.tableCursors, isEmpty);
+      expect(stats.pendingByTable.values.every((c) => c == 0), isTrue);
+    });
+  });
+
+  group('SyncHealthReport.from', () {
+    SyncStatistics stats({
+      SyncStatus status = SyncStatus.success,
+      bool online = true,
+      int queueLength = 0,
+      int pendingCommands = 0,
+      int pendingConflicts = 0,
+      Map<String, int> pendingByTable = const {'tasks': 0},
+      DateTime? lastSyncTime,
+      DateTime? nextRetryAt,
+    }) {
+      return SyncStatistics(
+        status: status,
+        isOnline: online,
+        isRealtimeActive: true,
+        lastSyncTime: lastSyncTime,
+        pendingByTable: pendingByTable,
+        queueLength: queueLength,
+        tableCursors: const {},
+        pendingConflicts: pendingConflicts,
+        pendingCommands: pendingCommands,
+        nextRetryAt: nextRetryAt,
+      );
+    }
+
+    test('healthy when online with nothing pending', () {
+      final report = SyncHealthReport.from(stats());
+      expect(report.level, SyncHealthLevel.healthy);
+      expect(report.details, isEmpty);
+    });
+
+    test('degraded when offline, stale, or work is queued', () {
+      final offline = SyncHealthReport.from(stats(online: false));
+      expect(offline.level, SyncHealthLevel.degraded);
+      expect(offline.details, contains('Device is offline'));
+
+      final now = DateTime(2026, 12, 29);
+      final stale = SyncHealthReport.from(
+        stats(lastSyncTime: now.subtract(const Duration(days: 2))),
+        now: now,
+      );
+      expect(stale.level, SyncHealthLevel.degraded);
+      expect(stale.headline, contains('behind'));
+
+      final queued = SyncHealthReport.from(
+        stats(
+          queueLength: 3,
+          pendingCommands: 1,
+          pendingByTable: const {'tasks': 2},
+        ),
+      );
+      expect(queued.level, SyncHealthLevel.degraded);
+      expect(queued.totalPending, 2);
+      expect(queued.details.length, 3);
+    });
+
+    test('escalates to actionRequired for conflicts and fatal errors', () {
+      final conflict = SyncHealthReport.from(stats(pendingConflicts: 1));
+      expect(conflict.level, SyncHealthLevel.actionRequired);
+      expect(conflict.needsAction, isTrue);
+
+      final fatal = SyncHealthReport.from(
+        stats(),
+        lastError: const SyncError('JWT expired', code: SyncErrorCode.auth),
+      );
+      expect(fatal.level, SyncHealthLevel.actionRequired);
+      expect(fatal.lastError?.code, SyncErrorCode.auth);
+
+      final transient = SyncHealthReport.from(
+        stats(),
+        lastError: const SyncError('reset', code: SyncErrorCode.network),
+      );
+      expect(transient.level, SyncHealthLevel.healthy);
+    });
   });
 
   group('Storage, crypto and SQL safety', () {

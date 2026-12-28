@@ -18,6 +18,7 @@ export 'src/models/remote_change.dart';
 export 'src/models/sync_command.dart';
 export 'src/models/sync_error.dart';
 export 'src/models/sync_event.dart';
+export 'src/models/sync_health.dart';
 export 'src/models/sync_operation.dart';
 export 'src/models/sync_record.dart';
 export 'src/models/sync_statistics.dart';

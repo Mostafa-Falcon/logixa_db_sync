@@ -6,7 +6,7 @@ import 'package:logixa_db_sync/src/models/sync_operation.dart';
 import 'package:logixa_db_sync/src/models/sync_record.dart';
 
 /// In-memory [LocalDatabase] for tests, prototypes, and ephemeral caches.
-class MemoryLocalDatabase implements LocalDatabase {
+class MemoryLocalDatabase implements BulkFetchLocalDatabase {
   /// Creates an in-memory database with the given name.
   MemoryLocalDatabase({this.databaseName = 'memory_db'});
 
@@ -98,6 +98,25 @@ class MemoryLocalDatabase implements LocalDatabase {
   }
 
   @override
+  Future<List<Map<String, dynamic>>> getByIds(
+    String tableName,
+    List<String> ids, {
+    bool includeDeleted = false,
+  }) async {
+    final table = SqlIdentifier.validate(tableName, label: 'tableName');
+    if (ids.isEmpty) return const <Map<String, dynamic>>[];
+    final wanted = ids.toSet();
+    return _rows(table)
+        .where(
+          (r) =>
+              wanted.contains(r['id'].toString()) &&
+              (includeDeleted || r['deleted_at'] == null),
+        )
+        .map(Map<String, dynamic>.from)
+        .toList();
+  }
+
+  @override
   Future<String> insert(
     String tableName,
     Map<String, dynamic> data, {
@@ -127,6 +146,34 @@ class MemoryLocalDatabase implements LocalDatabase {
       isDeleted: row['deleted_at'] != null,
     );
     return id;
+  }
+
+  /// Inserts or replaces many rows, marking each one dirty for upload.
+  @override
+  Future<List<String>> putAll(
+    String tableName,
+    List<Map<String, dynamic>> rows,
+  ) async {
+    final table = SqlIdentifier.validate(tableName, label: 'tableName');
+    _ensureOpen();
+    if (rows.isEmpty) return const <String>[];
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final ids = <String>[];
+    final target = _tables.putIfAbsent(table, () => []);
+    for (final data in rows) {
+      final id = data['id']?.toString() ?? _generateId();
+      final row = Map<String, dynamic>.from(data)
+        ..removeWhere((key, _) => key.startsWith('_'))
+        ..['id'] = id
+        ..['updated_at'] = now
+        ..['deleted_at'] = null;
+      target
+        ..removeWhere((r) => r['id'].toString() == id)
+        ..add(row);
+      await _markDirty(table, id, updatedAtMs: now);
+      ids.add(id);
+    }
+    return ids;
   }
 
   @override

@@ -13,6 +13,7 @@ import 'package:logixa_db_sync/src/models/remote_change.dart';
 import 'package:logixa_db_sync/src/models/sync_command.dart';
 import 'package:logixa_db_sync/src/models/sync_error.dart';
 import 'package:logixa_db_sync/src/models/sync_event.dart';
+import 'package:logixa_db_sync/src/models/sync_health.dart';
 import 'package:logixa_db_sync/src/models/sync_statistics.dart';
 import 'package:logixa_db_sync/src/models/sync_status.dart';
 import 'package:logixa_db_sync/src/models/sync_table_result.dart';
@@ -105,6 +106,7 @@ class SyncController extends ChangeNotifier {
   Future<void>? _syncInFlight;
 
   SyncStatus _status = SyncStatus.idle;
+  SyncError? _lastError;
   DateTime? _lastSyncTime;
   bool _isRealtimeActive = false;
   bool _initialized = false;
@@ -137,6 +139,12 @@ class SyncController extends ChangeNotifier {
 
   /// Underlying engine, exposed for advanced integrations.
   SyncEngine get engine => _engine;
+
+  /// Change tracker used to enumerate locally dirty rows.
+  ChangeTracker get changeTracker => _engine.changeTracker;
+
+  /// Most recent fatal error (auth, permission, schema) or `null`.
+  SyncError? get lastError => _lastError;
 
   /// TTL-aware JSON document cache backed by the configured [StorageAdapter].
   DocumentCache get cache => _cache;
@@ -433,6 +441,60 @@ class SyncController extends ChangeNotifier {
     );
   }
 
+  // Fatal error codes that require user/admin action rather than retry.
+  static const Set<SyncErrorCode> _fatalErrorCodes = {
+    SyncErrorCode.auth,
+    SyncErrorCode.permission,
+    SyncErrorCode.schema,
+  };
+
+  static bool _isFatalCode(SyncErrorCode code) =>
+      _fatalErrorCodes.contains(code);
+
+  /// Builds a health report from the current diagnostics snapshot.
+  ///
+  /// [staleAfter] is the age of the last successful sync after which the
+  /// report flags the client as behind. [now] is injectable for tests.
+  Future<SyncHealthReport> healthReport({
+    Duration staleAfter = const Duration(hours: 24),
+    DateTime? now,
+  }) async {
+    final stats = await statistics();
+    return SyncHealthReport.from(
+      stats,
+      staleAfter: staleAfter,
+      now: now,
+      lastError: _lastError,
+    );
+  }
+
+  /// Wipes every synchronized table locally and clears all pending sync work.
+  ///
+  /// Intended for sign-out and "reset application data" flows: local rows,
+  /// sync mappings, persisted cursors, the retry queue, queued commands and
+  /// pending conflicts are all cleared so the next sync starts from scratch.
+  ///
+  /// Data still present on the remote is **not** deleted; it will be pulled
+  /// again on the next sync. Returns the number of local rows removed.
+  Future<int> clearLocalData() async {
+    if (_disposed) return 0;
+    var removed = 0;
+    for (final table in _config.tables) {
+      removed += await _localDb.clearTable(table);
+    }
+    await _engine.resetCursors();
+    await _engine.queue.clear();
+    await _commandQueue.clear();
+    await _storage.clear();
+    _pendingConflicts.clear();
+    _lastError = null;
+    _lastSyncTime = null;
+    if (_disposed) return removed;
+    _status = SyncStatus.idle;
+    _notify();
+    return removed;
+  }
+
   DateTime? _earliestRetryAt() {
     final opRetry = _engine.queue.nextRetryAt;
     final cmdRetry = _commandQueue.nextRetryAt;
@@ -509,10 +571,15 @@ class SyncController extends ChangeNotifier {
       case SyncEventType.tableSyncStarted:
         _status = SyncStatus.syncing;
       case SyncEventType.syncCompleted:
+        _lastError = null;
         _status = _pendingConflicts.isEmpty
             ? SyncStatus.success
             : SyncStatus.conflict;
       case SyncEventType.syncFailed:
+        final error = event.error;
+        if (error != null && _isFatalCode(error.code)) {
+          _lastError = error;
+        }
         _status = SyncStatus.error;
       case SyncEventType.syncCancelled:
         _status = SyncStatus.idle;
