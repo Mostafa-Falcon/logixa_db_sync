@@ -203,10 +203,7 @@ class NetworkMonitor {
 
   Future<bool> _runProbe(Future<bool> Function() probe) async {
     try {
-      return await probe().timeout(
-        reachabilityTimeout,
-        onTimeout: () => false,
-      );
+      return await probe().timeout(reachabilityTimeout, onTimeout: () => false);
     } on Object {
       return false;
     }

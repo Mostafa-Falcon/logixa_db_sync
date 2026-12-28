@@ -16,9 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `SQLiteLocalDatabase.update` / `insert` with `preserveTimestamps: true` now records the supplied timestamp in `_sync_records` instead of `now`.
 - Analyzer: resolved a dangling doc-comment reference in `storage_adapter.dart`.
+- `NetworkMonitor.start()` resilience on platforms where the connectivity platform channel fails (e.g. Windows `PlatformException(-2147024809, NetworkManager::StartListen)`): `checkConnectivity()` failures are guarded, the connectivity stream has an `onError` handler recording the first failure in `lastError`, and the monitor falls back to probe-only mode driven by `reachabilityProbe` on a periodic `probeInterval` timer (default 20s), exposing new `isProbeOnly` / `onError` members. `SyncController._handleConnectivityChange` only runs a full sync when coming back from `offline`; periodic probe re-connections drain the command queue instead of forcing a sync every probe tick.
 
 ### Verification
-- `dart format` clean, `flutter analyze --fatal-infos` clean, **50/50** tests passing, `dart pub publish --dry-run` 0 warnings.
+- `dart format` clean, `flutter analyze --fatal-infos` clean, **52/52** tests passing (includes 2 new `NetworkMonitor resilience` tests), `dart pub publish --dry-run` 0 warnings.
 
 ## [2.0.0] - 2026-12-25
 
