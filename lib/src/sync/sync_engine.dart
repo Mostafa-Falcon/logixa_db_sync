@@ -37,6 +37,7 @@ class SyncEngine {
     required this.conflictResolver,
     required this.queue,
     this.commandQueue,
+    this.resolveLocalId,
   });
 
   /// Active configuration.
@@ -59,6 +60,15 @@ class SyncEngine {
 
   /// Optional durable queue for RPC/business commands.
   final CommandQueue? commandQueue;
+
+  /// Resolves a temporary local identifier to its produced server id before
+  /// replaying pending commands (implemented by the controller).
+  final Future<bool> Function({
+    required String localId,
+    required Object? remoteId,
+    required Iterable<String> remapParamValues,
+  })?
+  resolveLocalId;
 
   static const int _maxPagesPerPull = 10000;
   static const String _cursorPrefix = 'logixa_db_sync.cursor.';
@@ -338,7 +348,13 @@ class SyncEngine {
       if (_disposed || _cancelRequested || !remoteDb.isConnected) break;
       if (!command.canExecuteAt(now)) continue;
       try {
-        await _executeCommand(command);
+        // الأوامر الإنشائية التي تحمل معلمة offline_... تُنفَّذ استثناءً لأنها
+        // تُنتج المعرّف الحقيقي الذي تُحل به المعرّفات المحلية التالية.
+        if (_hasUnresolvedLocalId(command) &&
+            !_isCreateLikeCommand(command.commandName)) {
+          break;
+        }
+        await _executeWithLocalIdResolution(command);
         await target.remove(command.id);
         _emit(
           SyncEvent(
@@ -391,6 +407,129 @@ class SyncEngine {
     }
   }
 
+  /// Matches temporary local identifiers such as `offline_1735...` that apps
+  /// attach to rows created while offline.
+  static final RegExp localIdPattern = RegExp('offline_[A-Za-z0-9_]+');
+
+  /// Recursively collects every local identifier referenced by [value].
+  static Set<String> _localIdsIn(Object? value) {
+    final found = <String>{};
+    void visit(Object? node) {
+      if (node is String) {
+        for (final match in localIdPattern.allMatches(node)) {
+          found.add(match.group(0)!);
+        }
+      } else if (node is List) {
+        node.forEach(visit);
+      } else if (node is Map) {
+        node.values.forEach(visit);
+      }
+    }
+
+    visit(value);
+    return found;
+  }
+
+  /// Checks whether the command params still reference a local temporary id.
+  bool _hasUnresolvedLocalId(SyncCommand command) {
+    for (final value in command.params.values) {
+      if (value is String && localIdPattern.hasMatch(value)) return true;
+      if (value is List || value is Map) {
+        if (_localIdsIn(value).isNotEmpty) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Extracts the identifier returned by a create-like RPC handler so pending
+  /// commands referencing the placeholder can be remapped to the server id.
+  String? _extractCreatedId(Object? result) {
+    if (result == null) return null;
+    if (result is String) return result.isEmpty ? null : result;
+    if (result is Map) {
+      const candidates = ['id', 'p_id', 'order_id', 'customer_id', 'item_id'];
+      for (final key in candidates) {
+        final value = result[key]?.toString();
+        if (value != null && value.isNotEmpty) return value;
+      }
+      if (result.values.length == 1) {
+        final value = result.values.first?.toString();
+        if (value != null && value.isNotEmpty) return value;
+      }
+    }
+    return null;
+  }
+
+  /// Extracts the temporary id that identifies the row created by the
+  /// command, when any create-like param carries one (`p_offline_id`, ...).
+  String? _extractOfflineId(Map<String, dynamic> params) {
+    for (final entry in params.entries) {
+      if (entry.key.toLowerCase().contains('offline')) {
+        final value = entry.value?.toString();
+        if (value != null && localIdPattern.hasMatch(value)) {
+          return localIdPattern.firstMatch(value)?.group(0);
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Checks whether a command is a create-like command that produces a server
+  /// id which may need to be substituted into later commands.
+  bool _isCreateLikeCommand(String name) {
+    final normalized = name.toLowerCase();
+    return normalized.contains('create') ||
+        normalized.contains('add_') ||
+        normalized.contains('insert') ||
+        normalized.contains('upsert');
+  }
+
+  /// Replays `command`, then uses its result to resolve local ids referenced
+  /// by pending commands. Returns the created id when the command produced one.
+  ///
+  /// Create-like commands may carry a temporary placeholder param
+  /// (`p_offline_id`): the placeholder is stripped before the remote call and
+  /// every pending command referencing it is rewritten to the created id.
+  Future<String?> _executeWithLocalIdResolution(SyncCommand command) async {
+    final explicitId = _extractOfflineId(command.params);
+    // أمر الإنشاء يحمل المعرّف المؤقت في معلمة p_offline_id: نُزيلها قبل الإرسال
+    // لأنه لا يوجد عمود بهذا الاسم في السيرفر.
+    final stripped = explicitId == null
+        ? command
+        : command.copyWithParams(
+            _withoutPlaceholder(command.params, explicitId),
+          );
+    final result = await _executeCommand(stripped);
+    if (!_isCreateLikeCommand(command.commandName)) return null;
+    final createdId = _extractCreatedId(result);
+    if (createdId == null) return null;
+    if (explicitId == null) return createdId;
+    final resolver = resolveLocalId;
+    if (resolver != null) {
+      await resolver(
+        localId: explicitId,
+        remoteId: createdId,
+        remapParamValues: command.params.keys,
+      );
+    }
+    return createdId;
+  }
+
+  /// يُعيد نسخة من المعاملات بلا المعلمات التي تحمل المعرّف المؤقت
+  /// (`p_offline_id` وما شابهها).
+  static Map<String, dynamic> _withoutPlaceholder(
+    Map<String, dynamic> params,
+    String offlineId,
+  ) {
+    return <String, dynamic>{
+      for (final entry in params.entries)
+        if (!(entry.key.toLowerCase().contains('offline') &&
+            (entry.value?.toString().contains(offlineId) ?? false)))
+          entry.key: entry.value,
+    };
+  }
+
+  /// Executes a queued command through registered handlers or RPC fallback.
   Future<dynamic> _executeCommand(SyncCommand command) async {
     final handler = _commandHandlers[command.commandName];
     if (handler != null) {

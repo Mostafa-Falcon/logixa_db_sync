@@ -83,6 +83,20 @@ class SyncCommand {
   /// Encodes this command as a JSON string.
   String encode() => jsonEncode(toJson());
 
+  /// Returns a copy with updated parameters.
+  SyncCommand copyWithParams(Map<String, dynamic> params) {
+    return SyncCommand(
+      id: id,
+      commandName: commandName,
+      params: params,
+      idempotencyKey: idempotencyKey,
+      retryCount: retryCount,
+      lastError: lastError,
+      notBefore: notBefore,
+      createdAt: createdAt,
+    );
+  }
+
   /// Returns a copy with updated retry metadata.
   SyncCommand copyWith({
     int? retryCount,

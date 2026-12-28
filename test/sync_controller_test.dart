@@ -22,10 +22,13 @@ _setupController({SyncConfig? config, bool online = true}) async {
   await local.createTable('tasks', const ['title TEXT', 'done INTEGER']);
   final remote = FakeRemoteDatabase();
   final connectivity = StreamController<List<ConnectivityResult>>.broadcast();
+  // `failureThreshold: 1` للحفاظ على سلوك الاختبار المتوقع: أول فحص يعيد
+  // `none` يُحوِّل الحالة إلى offline فورًا (الافتراضي 2 يتطلب فحصين).
   final monitor = NetworkMonitor(
     checkConnectivity: () async =>
         online ? [ConnectivityResult.wifi] : [ConnectivityResult.none],
     connectivityStream: connectivity.stream,
+    failureThreshold: 1,
   );
   final controller = SyncController(
     config:

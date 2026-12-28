@@ -126,9 +126,12 @@ void main() {
       final remote = FakeRemoteDatabase();
       final connectivity =
           StreamController<List<ConnectivityResult>>.broadcast();
+      // `failureThreshold: 1` حتى يُعتبر أول فحص «لا اتصال» انقطاعًا فوريًا
+      // كما يتوقع هذا الاختبار (مع الافتراضي 2 يحتاج العتبة فحصين متتاليين).
       final monitor = NetworkMonitor(
         checkConnectivity: () async => [ConnectivityResult.none],
         connectivityStream: connectivity.stream,
+        failureThreshold: 1,
       );
 
       final controller = SyncController(
@@ -220,6 +223,131 @@ void main() {
         'step_two',
       ]);
     });
+  });
+
+  group('Offline local id resolution', () {
+    test(
+      'resolveLocalId rewrites dependent params and nested values',
+      () async {
+        final local = MemoryLocalDatabase();
+        await local.open();
+        await local.createTable('orders', const ['total INTEGER']);
+        final remote = FakeRemoteDatabase();
+        final monitor = NetworkMonitor(
+          checkConnectivity: () async => [ConnectivityResult.wifi],
+          connectivityStream: const Stream<List<ConnectivityResult>>.empty(),
+        );
+        final controller = SyncController(
+          config: SyncConfig.forTables(
+            const ['orders'],
+            autoSyncOnConnectivity: false,
+            realtimeEnabled: false,
+            retryBaseDelay: Duration.zero,
+          ),
+          localDb: local,
+          remoteDb: remote,
+          networkMonitor: monitor,
+        );
+        addTearDown(controller.dispose);
+        await controller.initialize();
+
+        await controller.enqueueCommand(
+          'create_order_transaction',
+          params: const {
+            'p_order_no': 'LC-1',
+            'p_services': [
+              {'service_id': 'offline_svc_2', 'price': 50},
+            ],
+          },
+          executeImmediately: false,
+        );
+        await controller.enqueueCommand(
+          'update_status',
+          params: const {
+            'p_order_id': 'offline_svc_2',
+            'p_status': 'completed',
+          },
+          executeImmediately: false,
+        );
+
+        final changed = await controller.resolveLocalId(
+          localId: 'offline_svc_2',
+          remoteId: 'server-uuid-2',
+        );
+        expect(changed, isTrue);
+
+        final pending = controller.commandQueue.pendingCommands;
+        expect(pending, hasLength(2));
+        expect(pending[0].params['p_services'], [
+          {'service_id': 'server-uuid-2', 'price': 50},
+        ]);
+        expect(pending[1].params['p_order_id'], 'server-uuid-2');
+      },
+    );
+    test(
+      'placeholder offline id is stripped and remapped after create',
+      () async {
+        final local = MemoryLocalDatabase();
+        await local.open();
+        await local.createTable('orders', const ['total INTEGER']);
+        final remote = FakeRemoteDatabase();
+        final monitor = NetworkMonitor(
+          checkConnectivity: () async => [ConnectivityResult.wifi],
+          connectivityStream: const Stream<List<ConnectivityResult>>.empty(),
+        );
+        final controller = SyncController(
+          config: SyncConfig.forTables(
+            const ['orders'],
+            autoSyncOnConnectivity: false,
+            realtimeEnabled: false,
+            retryBaseDelay: Duration.zero,
+          ),
+          localDb: local,
+          remoteDb: remote,
+          networkMonitor: monitor,
+        );
+        addTearDown(controller.dispose);
+        await controller.initialize();
+
+        Map<String, dynamic>? seenCreate;
+        remote.rpcHandlers['create_order_transaction'] = (params) async {
+          seenCreate = params;
+          return 'server-order-9';
+        };
+        Map<String, dynamic>? seenUpdate;
+        remote.rpcHandlers['update_status'] = (params) async {
+          seenUpdate = params;
+        };
+
+        await controller.enqueueCommand(
+          'create_order_transaction',
+          params: const {
+            'p_order_no': 'LC-2',
+            'p_offline_id': 'offline_order_77',
+          },
+          executeImmediately: false,
+        );
+        await controller.enqueueCommand(
+          'update_status',
+          params: const {
+            'p_order_id': 'offline_order_77',
+            'p_status': 'completed',
+          },
+          executeImmediately: false,
+        );
+
+        await controller.processCommands();
+
+        // المعرّف المؤقت يُزال من حمولة الإنشاء قبل الإرسال.
+        expect(seenCreate, isNotNull);
+        expect(seenCreate!.containsKey('p_offline_id'), isFalse);
+        // الأمر التابع يُنفَّذ بالمعرّف السحابي الحقيقي (بعد انتهاء المهلة).
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await controller.processCommands();
+        expect(seenUpdate?['p_order_id'], 'server-order-9');
+        expect(controller.commandQueue.length, 0);
+      },
+    );
   });
 
   group('NetworkMonitor resilience', () {

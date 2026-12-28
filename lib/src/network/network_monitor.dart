@@ -34,6 +34,7 @@ class NetworkMonitor {
     this.connectivityStream,
     this.probeInterval = const Duration(seconds: 20),
     this.onError,
+    this.failureThreshold = 2,
   });
 
   /// Optional probe returning true when the remote endpoint is reachable.
@@ -56,17 +57,52 @@ class NetworkMonitor {
   /// fails; receives the platform error for logging/diagnostics.
   final void Function(Object error)? onError;
 
+  /// Number of consecutive reachability failures required before the monitor
+  /// reports `disconnected`.
+  ///
+  /// A single transient hiccup (a slow DNS answer, a momentary router reset)
+  /// must not flip a healthy workstation into "offline", so the monitor needs
+  /// [failureThreshold] consecutive failures before it declares disconnection.
+  /// Set to `1` to disable the hysteresis.
+  final int failureThreshold;
+
   final Connectivity _connectivity = Connectivity();
   final StreamController<NetworkStatus> _statusController =
       StreamController<NetworkStatus>.broadcast();
   StreamSubscription<List<ConnectivityResult>>? _subscription;
   Timer? _probeTimer;
+  Timer? _fastProbeTimer;
+  int _fastProbeStep = 0;
+
+  /// Number of probes in the fast burst run right after probe-only mode is
+  /// entered (or after a successful probe when the app resumes) before falling
+  /// back to [probeInterval]. Keeps first-minute recovery at ≤ 15s instead of
+  /// waiting a full [probeInterval] for the first re-check.
+  static const int _fastProbeMaxAttempts = 4;
+
+  /// Delays of the short burst of probes run right after probe-only mode is
+  /// entered or right after a probe succeeded (e.g. app resumed). They restore
+  /// connectivity quickly without hammering the endpoint forever.
+  static const List<Duration> _fastProbeDelays = <Duration>[
+    Duration(seconds: 2),
+    Duration(seconds: 4),
+    Duration(seconds: 8),
+    Duration(seconds: 15),
+  ];
 
   NetworkStatus _currentStatus = NetworkStatus.unknown;
   bool _started = false;
   bool _probeOnly = false;
   bool _probing = false;
+  int _consecutiveFailures = 0;
   Object? _lastError;
+
+  /// Whether the last reachability probe succeeded; `null` until a probe ran.
+  ///
+  /// Lets callers tell apart "offline because the network is really down" from
+  /// "offline long ago whose status was never re-evaluated" (probe-only mode).
+  bool? get lastProbeReachable => _lastProbeReachable;
+  bool? _lastProbeReachable;
 
   /// Broadcast stream of connectivity changes.
   Stream<NetworkStatus> get statusStream => _statusController.stream;
@@ -84,12 +120,19 @@ class NetworkMonitor {
   /// because the native connectivity stream failed to start.
   bool get isProbeOnly => _probeOnly;
 
+  /// Runs [reachabilityProbe] immediately and publishes the resulting status,
+  /// bypassing [probeInterval] (used on startup, on app resume, or when the
+  /// user asks to retry). No-op when no probe is configured or already probing.
+  Future<void> probeNow() => _probeNow();
+
   /// Starts monitoring; calling this repeatedly is a no-op.
   Future<void> start() async {
     if (_started) return;
     _started = true;
     _lastError = null;
     _probeOnly = false;
+    _consecutiveFailures = 0;
+    _lastProbeReachable = null;
 
     var initial = const <ConnectivityResult>[];
     try {
@@ -117,17 +160,28 @@ class NetworkMonitor {
     } on Object catch (error) {
       _recordConnectivityError(error);
     }
+
+    // بعد فشل مصدر التوصيل الأصلي لا يوجد حدث يوقظنا عند عودة الإنترنت،
+    // فنبدأ بسلسلة استطلاع متسارعة (2/4/8/15/20 ث) بدل انتظار 20 ث ثابتة.
+    if (_probeOnly) {
+      _scheduleFastProbe();
+    }
   }
 
   /// Stops monitoring without closing the broadcast stream so it can restart.
   Future<void> stop() async {
     _probeTimer?.cancel();
     _probeTimer = null;
+    _fastProbeTimer?.cancel();
+    _fastProbeTimer = null;
+    _fastProbeStep = 0;
     await _subscription?.cancel();
     _subscription = null;
     _started = false;
     _probeOnly = false;
     _probing = false;
+    _consecutiveFailures = 0;
+    _lastProbeReachable = null;
     _setStatus(NetworkStatus.unknown);
   }
 
@@ -174,11 +228,64 @@ class NetworkMonitor {
     _probing = true;
     try {
       final reachable = await _runProbe(probe);
-      _setStatus(
-        reachable ? NetworkStatus.connected : NetworkStatus.disconnected,
-      );
+      _lastProbeReachable = reachable;
+      _publishReachability(reachable);
     } finally {
       _probing = false;
+    }
+  }
+
+  /// Schedules a single follow-up probe after [delay] (cancels any pending one).
+  void _scheduleFastProbeStep(Duration delay) {
+    _fastProbeTimer?.cancel();
+    _fastProbeTimer = Timer(delay, () {
+      _fastProbeTimer = null;
+      if (!_started || _probing || _statusController.isClosed) return;
+      unawaited(
+        _probeNow().then((_) {
+          if (!_started) return;
+          if (_lastProbeReachable ?? false) {
+            // نجح الاستطلاع: أوقف التسارع (العودة للاستطلاع الدوري العادي).
+            _fastProbeStep = 0;
+            return;
+          }
+          _scheduleNextFastProbe();
+        }),
+      );
+    });
+  }
+
+  /// Advances the fast-probe burst until [_fastProbeMaxAttempts] is reached,
+  /// then falls back to [probeInterval] via the periodic timer.
+  void _scheduleNextFastProbe() {
+    if (_fastProbeStep >= _fastProbeDelays.length ||
+        _fastProbeStep >= _fastProbeMaxAttempts) {
+      _fastProbeStep = 0;
+      return;
+    }
+    final delay = _fastProbeDelays[_fastProbeStep];
+    _fastProbeStep++;
+    _scheduleFastProbeStep(probeInterval < delay ? probeInterval : delay);
+  }
+
+  /// Starts a fresh burst of fast probes (used at monitor start in probe-only
+  /// mode and when the app resumes from the background).
+  void _scheduleFastProbe() {
+    if (!_started || reachabilityProbe == null) return;
+    if (probeInterval <= Duration.zero) return;
+    _fastProbeStep = 0;
+    _scheduleNextFastProbe();
+  }
+
+  /// Requests an immediate probe and re-arms the fast burst if still offline.
+  ///
+  /// Call from lifecycle events (app resume) or from a user "retry" action to
+  /// get a fresh status right away instead of waiting for [probeInterval].
+  Future<void> retryNow() async {
+    if (!_started) return;
+    await _probeNow();
+    if (!(_lastProbeReachable ?? true) && _probeOnly) {
+      _scheduleFastProbe();
     }
   }
 
@@ -196,9 +303,24 @@ class NetworkMonitor {
     } else {
       reachable = hasInterface && await _runProbe(probe);
     }
-    _setStatus(
-      reachable ? NetworkStatus.connected : NetworkStatus.disconnected,
-    );
+    _publishReachability(reachable);
+  }
+
+  /// ينشر حالة الاتصال مع «تخلفية» (hysteresis): لا نُعلن انقطاع الشبكة إلا
+  /// بعد [failureThreshold] فشل متتالٍ، حتى لا تتحول لحظة بطء مؤقتة إلى
+  /// شارة «أوفلاين» خاطئة.
+  void _publishReachability(bool reachable) {
+    if (reachable) {
+      _consecutiveFailures = 0;
+      _setStatus(NetworkStatus.connected);
+      return;
+    }
+    _consecutiveFailures++;
+    if (_consecutiveFailures >= failureThreshold) {
+      _setStatus(NetworkStatus.disconnected);
+    }
+    // قبل بلوغ العتبة نحتفظ بالحالة السابقة (متصل/غير معروف) بدل إعلان
+    // انقطاع مبكر خاطئ.
   }
 
   Future<bool> _runProbe(Future<bool> Function() probe) async {

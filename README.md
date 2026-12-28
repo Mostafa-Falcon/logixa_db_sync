@@ -336,7 +336,7 @@ If `logixa_db_sync` helps your project, please give the package a **like on pub.
 
 - **Like on pub.dev**: [pub.dev/packages/logixa_db_sync](https://pub.dev/packages/logixa_db_sync)
 - **Comments, issues or ideas**: [github.com/Mostafa-Falcon/logixa_db_sync/issues](https://github.com/Mostafa-Falcon/logixa_db_sync/issues)
-- **Contact the team**: [logixa-lx.vercel.app](https://logixa-lx.vercel.app/)
+- **Contact the team**: [logixa-ds.vercel.app](https://logixa-ds.vercel.app/)
 
 Feedback is always welcome — report a bug, request a feature, or tell us how you use the package.
 
@@ -347,4 +347,4 @@ MIT. See [LICENSE](LICENSE).
 ## Credits
 
 Developed by **Logixa Digital Systems** — Lead Architect: Eng. Mostafa Mousa
-(Abu Raheem). Homepage: [logixa-lx.vercel.app](https://logixa-lx.vercel.app/).
+(Abu Raheem). Homepage: [logixa-ds.vercel.app](https://logixa-ds.vercel.app/).

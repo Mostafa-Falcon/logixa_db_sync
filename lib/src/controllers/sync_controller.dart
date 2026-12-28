@@ -80,6 +80,7 @@ class SyncController extends ChangeNotifier {
           ),
       queue: SyncQueue(localDb),
       commandQueue: _commandQueue,
+      resolveLocalId: resolveLocalId,
     );
   }
 
@@ -341,6 +342,62 @@ class SyncController extends ChangeNotifier {
     if (_disposed) return;
     await _commandQueue.clear();
     _notify();
+  }
+
+  /// Resolves a temporary local identifier (for example `offline_...`) to the
+  /// real server identifier produced when its creation command replays.
+  ///
+  /// Scans every pending command's params (including nested lists/maps such as
+  /// `p_services`) and replaces [localId] with [remoteId]. Retry metadata is
+  /// reset so the remapped command runs on the next pass.
+  ///
+  /// Returns `true` when at least one pending command was updated.
+  Future<bool> resolveLocalId({
+    required String localId,
+    required Object? remoteId,
+    Iterable<String> remapParamValues = const <String>[],
+  }) async {
+    if (_disposed ||
+        localId.isEmpty ||
+        remoteId == null ||
+        remoteId.toString().isEmpty) {
+      return false;
+    }
+    final target = remoteId.toString();
+    var changed = false;
+    // الإزاحة متكررة لأوامر قد تكون نفسها تحتوي المعرّف لأكثر من مرة.
+    for (final command in _commandQueue.pendingCommands.toList()) {
+      final replaced = _replaceInValue(command.params, localId, target);
+      if (replaced is! Map<String, dynamic> ||
+          replaced.toString() == command.params.toString()) {
+        continue;
+      }
+      await _commandQueue.update(command.id, command.copyWithParams(replaced));
+      changed = true;
+    }
+    if (changed) _notify();
+    return changed;
+  }
+
+  /// Recursively replaces every occurrence of [localId] inside strings, lists
+  /// and maps (including JSON-encoded strings such as `p_services`).
+  static Object? _replaceInValue(Object? value, String localId, String target) {
+    if (value is String) {
+      if (!value.contains(localId) || value.contains(target)) return value;
+      return value.replaceAll(localId, target);
+    }
+    if (value is List) {
+      return value
+          .map((e) => _replaceInValue(e, localId, target))
+          .toList(growable: false);
+    }
+    if (value is Map) {
+      return <String, dynamic>{
+        for (final entry in value.entries)
+          entry.key.toString(): _replaceInValue(entry.value, localId, target),
+      };
+    }
+    return value;
   }
 
   /// Requests cancellation of the running synchronization pass.
