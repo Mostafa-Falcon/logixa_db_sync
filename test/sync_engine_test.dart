@@ -284,10 +284,7 @@ void main() {
         // (wall-clock dependent). Clear it so the retry is eligible now — this
         // is what the scheduler would do once `nextRetryAt` arrives.
         final pending = restarted.queue.pendingOperations.single;
-        await restarted.queue.updateOperation(
-          pending.id,
-          pending.copyWith(),
-        );
+        await restarted.queue.updateOperation(pending.id, pending.copyWith());
 
         remote.failInsert = false;
         await restarted.processQueue();
