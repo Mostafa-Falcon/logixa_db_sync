@@ -1,0 +1,10 @@
+.dart_tool/
+.build/
+build/
+*.iml
+.idea/
+*.lock
+*.js.map
+.DS_Store
+packages/
+example/build/

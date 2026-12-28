@@ -1,0 +1,1342 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:logixa_db_sync/src/config/sync_config.dart';
+import 'package:logixa_db_sync/src/local/change_tracker.dart';
+import 'package:logixa_db_sync/src/local/local_database.dart';
+import 'package:logixa_db_sync/src/models/conflict.dart';
+import 'package:logixa_db_sync/src/models/remote_change.dart';
+import 'package:logixa_db_sync/src/models/sync_command.dart';
+import 'package:logixa_db_sync/src/models/sync_error.dart';
+import 'package:logixa_db_sync/src/models/sync_event.dart';
+import 'package:logixa_db_sync/src/models/sync_operation.dart';
+import 'package:logixa_db_sync/src/models/sync_record.dart';
+import 'package:logixa_db_sync/src/models/sync_status.dart';
+import 'package:logixa_db_sync/src/models/sync_table_result.dart';
+import 'package:logixa_db_sync/src/remote/remote_database.dart';
+import 'package:logixa_db_sync/src/sync/command_queue.dart';
+import 'package:logixa_db_sync/src/sync/conflict_resolver.dart';
+import 'package:logixa_db_sync/src/sync/sync_queue.dart';
+
+/// Custom executor for queued [SyncCommand] operations.
+typedef CommandHandler = Future<dynamic> Function(SyncCommand command);
+
+/// Core bidirectional synchronization engine.
+///
+/// Pulls remote changes first (resolving conflicts against dirty local rows),
+/// then pushes remaining local changes, drains the durable retry queue, and
+/// processes queued RPC/business commands. Per-table cursors are persisted so
+/// partial failures never skip rows.
+class SyncEngine {
+  /// Creates a synchronization engine.
+  SyncEngine({
+    required this.config,
+    required this.localDb,
+    required this.remoteDb,
+    required this.changeTracker,
+    required this.conflictResolver,
+    required this.queue,
+    this.commandQueue,
+  });
+
+  /// Active configuration.
+  final SyncConfig config;
+
+  /// Local database adapter.
+  final LocalDatabase localDb;
+
+  /// Remote database adapter.
+  final RemoteDatabase remoteDb;
+
+  /// Tracker used to enumerate locally dirty rows.
+  final ChangeTracker changeTracker;
+
+  /// Resolver used when no per-table custom resolver is configured.
+  final ConflictResolver conflictResolver;
+
+  /// Durable retry queue.
+  final SyncQueue queue;
+
+  /// Optional durable queue for RPC/business commands.
+  final CommandQueue? commandQueue;
+
+  static const int _maxPagesPerPull = 10000;
+  static const String _cursorPrefix = 'logixa_db_sync.cursor.';
+
+  final StreamController<SyncEvent> _eventController =
+      StreamController<SyncEvent>.broadcast();
+  final Map<String, DateTime> _cursors = {};
+  final Set<String> _deferredConflictKeys = {};
+  final Map<String, CommandHandler> _commandHandlers = {};
+  final Random _jitter = Random.secure();
+
+  static String _conflictKey(String table, String localId) =>
+      '$table::$localId';
+
+  Future<void> _gate = Future<void>.value();
+  Future<Map<String, SyncTableResult>>? _activeSyncAll;
+  int _activeSyncCount = 0;
+  SyncStatus _status = SyncStatus.idle;
+  DateTime? _lastSyncTime;
+  bool _cancelRequested = false;
+  bool _disposed = false;
+
+  /// Stream of engine-level events.
+  Stream<SyncEvent> get eventStream => _eventController.stream;
+
+  /// Current engine status.
+  SyncStatus get status => _status;
+
+  /// Timestamp of the last successful full synchronization pass.
+  DateTime? get lastSyncTime => _lastSyncTime;
+
+  /// Last successfully applied remote cursor per table.
+  Map<String, DateTime> get tableCursors => Map.unmodifiable(_cursors);
+
+  /// Whether a synchronization pass is currently running.
+  bool get isSyncing => _activeSyncCount > 0;
+
+  /// Loads persisted queue entries, queued commands, and per-table cursors.
+  Future<void> initialize() async {
+    await queue.load();
+    await commandQueue?.load();
+    for (final table in config.tables) {
+      final raw = await localDb.getMeta('$_cursorPrefix$table');
+      final parsed = _parseCursor(raw);
+      if (parsed != null) {
+        _cursors[table] = parsed;
+      }
+    }
+  }
+
+  /// Registers a custom local handler for queued [SyncCommand] executions.
+  void registerCommandHandler(String commandName, CommandHandler handler) {
+    _commandHandlers[commandName] = handler;
+  }
+
+  /// Enqueues an offline RPC or business command in FIFO order.
+  Future<SyncCommand> enqueueCommand(
+    String commandName, {
+    Map<String, dynamic> params = const <String, dynamic>{},
+    String? idempotencyKey,
+  }) async {
+    final target = commandQueue;
+    if (target == null) {
+      throw StateError(
+        'Cannot enqueueCommand without a CommandQueue configured on SyncEngine.',
+      );
+    }
+    final now = DateTime.now();
+    final suffix = _jitter.nextInt(1 << 20).toRadixString(36);
+    final command = SyncCommand(
+      id: 'cmd_${now.microsecondsSinceEpoch}_$suffix',
+      commandName: commandName,
+      params: Map<String, dynamic>.from(params),
+      idempotencyKey: idempotencyKey,
+      createdAt: now,
+    );
+    await target.enqueue(command);
+    _emit(
+      SyncEvent(
+        type: SyncEventType.commandQueued,
+        message: 'Queued command $commandName (${command.id})',
+        timestamp: now,
+      ),
+    );
+    return command;
+  }
+
+  /// Drains eligible commands from [commandQueue] in FIFO order.
+  Future<void> processCommands() => _serialized(_processCommandsInternal);
+
+  /// Requests cancellation of the currently running pass.
+  // ignore: use_setters_to_change_properties
+  void cancelSync() => _cancelRequested = true;
+
+  /// Synchronizes every configured table; concurrent calls share one pass.
+  Future<Map<String, SyncTableResult>> syncAll() {
+    final active = _activeSyncAll;
+    if (active != null) return active;
+    final completer = Completer<Map<String, SyncTableResult>>();
+    _activeSyncAll = completer.future;
+    _serialized(() => _runSyncPass(config.tables.toList()))
+        .then(completer.complete)
+        .catchError((Object error, StackTrace stackTrace) {
+          completer.completeError(error, stackTrace);
+          // Prevent unhandled error if no other caller awaits the shared future.
+          unawaited(
+            completer.future.catchError((_) => <String, SyncTableResult>{}),
+          );
+        })
+        .whenComplete(() {
+          _activeSyncAll = null;
+        });
+    return completer.future;
+  }
+
+  /// Synchronizes a single table without touching other tables.
+  Future<SyncTableResult> syncTable(String tableName) async {
+    final results = await _serialized(() => _runSyncPass([tableName]));
+    return results[tableName] ?? SyncTableResult(tableName: tableName);
+  }
+
+  /// Pulls remote changes for one table only.
+  Future<SyncTableResult> pullTable(String tableName) => _serialized(() async {
+    _validateConfiguredTable(tableName);
+    final result = SyncTableResult(tableName: tableName);
+    if (!_shouldPull(tableName) || _disposed) return result;
+    _cancelRequested = false;
+    await _pullTable(tableName, result);
+    await _persistCursor(tableName);
+    return result;
+  });
+
+  /// Pushes local changes for one table only.
+  Future<SyncTableResult> pushTable(String tableName) => _serialized(() async {
+    _validateConfiguredTable(tableName);
+    final result = SyncTableResult(tableName: tableName);
+    if (!_shouldPush(tableName) || _disposed) return result;
+    _cancelRequested = false;
+    await _pushTable(tableName, result);
+    await _processQueueInternal(tableName: tableName);
+    return result;
+  });
+
+  /// Applies a single realtime change using the same conflict rules as a pull.
+  Future<void> applyRemoteChange(RemoteChange change) => _serialized(() async {
+    if (_disposed || !config.tables.contains(change.tableName)) return;
+    if (!_shouldPull(change.tableName) || !config.realtimeEnabled) return;
+    final table = change.tableName;
+    _emit(
+      SyncEvent(
+        type: SyncEventType.remoteChangeReceived,
+        tableName: table,
+        remoteChange: change,
+        timestamp: DateTime.now(),
+      ),
+    );
+
+    if (change.type == RemoteChangeType.delete) {
+      final mapping = await localDb.getSyncRecordByRemoteId(
+        table,
+        change.recordId,
+      );
+      if (mapping != null) {
+        await localDb.hardDelete(table, mapping.localId);
+      }
+      return;
+    }
+
+    final columns = config.configFor(table).columns;
+    final row = await _withTimeout(
+      remoteDb.getById(table, change.recordId, columns: columns),
+      table,
+    );
+    if (row == null) {
+      final mapping = await localDb.getSyncRecordByRemoteId(
+        table,
+        change.recordId,
+      );
+      if (mapping != null) {
+        await localDb.hardDelete(table, mapping.localId);
+      }
+      return;
+    }
+    await _applyRemoteRow(table, row);
+    final remoteUpdatedAt = _parseDateTime(row['updated_at']);
+    if (remoteUpdatedAt != null) {
+      final current = _cursors[table];
+      if (current == null || remoteUpdatedAt.isAfter(current)) {
+        _cursors[table] = remoteUpdatedAt;
+        await _persistCursor(table);
+      }
+    }
+  });
+
+  /// Drains eligible operations from the durable queue with exponential
+  /// backoff, without blocking the caller.
+  Future<void> processQueue({String? tableName}) =>
+      _serialized(() => _processQueueInternal(tableName: tableName));
+
+  Future<void> _processQueueInternal({String? tableName}) async {
+    if (_disposed || !remoteDb.isConnected) return;
+    final now = DateTime.now();
+    final eligible = queue.pendingOperations.where(
+      (op) =>
+          (tableName == null || op.tableName == tableName) &&
+          op.canRetryAt(now),
+    );
+    for (final operation in eligible.toList()) {
+      if (_disposed || _cancelRequested || !remoteDb.isConnected) break;
+      try {
+        final resolvedRemoteId = await _executeOperation(operation);
+        await queue.removeOperation(operation.id);
+        if (operation.type == SyncOperationType.delete &&
+            operation.localId != null) {
+          await localDb.hardDelete(operation.tableName, operation.localId!);
+        } else {
+          await _markMappingCleanIfUnchanged(
+            operation,
+            resolvedRemoteId: resolvedRemoteId,
+          );
+        }
+        _emit(
+          SyncEvent(
+            type: SyncEventType.operationProcessed,
+            tableName: operation.tableName,
+            message: 'Processed ${operation.id}',
+            timestamp: DateTime.now(),
+          ),
+        );
+      } on Object catch (error) {
+        final syncError = SyncError.fromObject(
+          error,
+          tableName: operation.tableName,
+        );
+        final nextAttempts = operation.retryCount + 1;
+        if (nextAttempts >= config.maxRetries || _isFatal(syncError.code)) {
+          await queue.removeOperation(operation.id);
+          _emit(
+            SyncEvent(
+              type: SyncEventType.syncFailed,
+              tableName: operation.tableName,
+              error: syncError,
+              message:
+                  'Operation ${operation.id} dropped: ${syncError.message}',
+              timestamp: DateTime.now(),
+            ),
+          );
+          continue;
+        }
+        final delay = _backoff(nextAttempts);
+        await queue.enqueue(
+          operation.copyWith(
+            retryCount: nextAttempts,
+            lastError: syncError.message,
+            notBefore: DateTime.now().add(delay),
+          ),
+        );
+        _emit(
+          SyncEvent(
+            type: SyncEventType.operationQueued,
+            tableName: operation.tableName,
+            error: syncError,
+            message: 'Retry ${operation.id} in ${delay.inSeconds}s',
+            timestamp: DateTime.now(),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _processCommandsInternal() async {
+    final target = commandQueue;
+    if (target == null || _disposed || !remoteDb.isConnected) return;
+    final now = DateTime.now();
+    final snapshot = target.pendingCommands.toList();
+    for (final command in snapshot) {
+      if (_disposed || _cancelRequested || !remoteDb.isConnected) break;
+      if (!command.canExecuteAt(now)) continue;
+      try {
+        await _executeCommand(command);
+        await target.remove(command.id);
+        _emit(
+          SyncEvent(
+            type: SyncEventType.commandProcessed,
+            message: 'Processed command ${command.commandName} (${command.id})',
+            timestamp: DateTime.now(),
+          ),
+        );
+      } on Object catch (error) {
+        final syncError = SyncError.fromObject(error);
+        final nextAttempts = command.retryCount + 1;
+        if (nextAttempts >= config.maxRetries || _isFatal(syncError.code)) {
+          await target.remove(command.id);
+          _emit(
+            SyncEvent(
+              type: SyncEventType.syncFailed,
+              error: syncError,
+              message:
+                  'Command ${command.commandName} (${command.id}) dropped: ${syncError.message}',
+              timestamp: DateTime.now(),
+            ),
+          );
+          continue;
+        }
+        final delay = _backoff(nextAttempts);
+        await target.update(
+          command.id,
+          command.copyWith(
+            retryCount: nextAttempts,
+            lastError: syncError.message,
+            notBefore: DateTime.now().add(delay),
+          ),
+        );
+        _emit(
+          SyncEvent(
+            type: SyncEventType.commandQueued,
+            error: syncError,
+            message:
+                'Retry command ${command.commandName} in ${delay.inSeconds}s',
+            timestamp: DateTime.now(),
+          ),
+        );
+        // Stop FIFO replay when a transient network/timeout error occurs so
+        // dependent subsequent commands preserve ordering.
+        if (syncError.code == SyncErrorCode.network ||
+            syncError.code == SyncErrorCode.timeout) {
+          break;
+        }
+      }
+    }
+  }
+
+  Future<dynamic> _executeCommand(SyncCommand command) async {
+    final handler = _commandHandlers[command.commandName];
+    if (handler != null) {
+      return _withTimeout(handler(command), command.commandName);
+    }
+    final remote = remoteDb;
+    if (remote is RpcRemoteDatabase) {
+      return _withTimeout(
+        remote.executeRpc(command.commandName, params: command.params),
+        command.commandName,
+      );
+    }
+    throw SyncError(
+      'No CommandHandler or RpcRemoteDatabase available for "${command.commandName}"',
+      code: SyncErrorCode.schema,
+    );
+  }
+
+  /// Clears every persisted cursor so the next pass performs a full pull.
+  Future<void> resetCursors() => _serialized(() async {
+    _cursors.clear();
+    for (final table in config.tables) {
+      await localDb.removeMeta('$_cursorPrefix$table');
+    }
+  });
+
+  /// Closes the event stream; does not close database adapters.
+  Future<void> dispose() async {
+    _disposed = true;
+    _cancelRequested = true;
+    if (!_eventController.isClosed) {
+      await _eventController.close();
+    }
+  }
+
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final next = _gate.then((_) => action());
+    _gate = next.then((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  void _validateConfiguredTable(String table) {
+    if (!config.tables.contains(table)) {
+      throw SyncError(
+        'Table "$table" is not part of SyncConfig.tables',
+        code: SyncErrorCode.schema,
+        tableName: table,
+      );
+    }
+  }
+
+  Future<Map<String, SyncTableResult>> _runSyncPass(List<String> tables) async {
+    _activeSyncCount++;
+    try {
+      return await _performSync(tables);
+    } finally {
+      _activeSyncCount--;
+    }
+  }
+
+  Future<Map<String, SyncTableResult>> _performSync(List<String> tables) async {
+    _cancelRequested = false;
+    _setStatus(SyncStatus.syncing);
+    final results = <String, SyncTableResult>{};
+    var hadErrors = false;
+
+    try {
+      for (final table in tables) {
+        if (_disposed || _cancelRequested) break;
+        if (!config.tables.contains(table)) {
+          throw SyncError(
+            'Table "$table" is not part of SyncConfig.tables',
+            code: SyncErrorCode.schema,
+            tableName: table,
+          );
+        }
+        _emit(
+          SyncEvent(
+            type: SyncEventType.tableSyncStarted,
+            tableName: table,
+            timestamp: DateTime.now(),
+          ),
+        );
+        final result = SyncTableResult(tableName: table);
+        try {
+          if (_shouldPull(table)) {
+            await _pullTable(table, result);
+            await _persistCursor(table);
+          }
+          if (!_cancelRequested && _shouldPush(table)) {
+            await _pushTable(table, result);
+          }
+          if (!_cancelRequested && remoteDb.isConnected) {
+            await _processQueueInternal(tableName: table);
+          }
+        } on Object catch (error) {
+          hadErrors = true;
+          final syncError = SyncError.fromObject(error, tableName: table);
+          result.errors.add(syncError.toString());
+          _emit(
+            SyncEvent(
+              type: SyncEventType.syncFailed,
+              tableName: table,
+              error: syncError,
+              message: syncError.message,
+              timestamp: DateTime.now(),
+            ),
+          );
+          if (_isFatal(syncError.code)) rethrow;
+        }
+        results[table] = result;
+        _emit(
+          SyncEvent(
+            type: SyncEventType.tableSyncCompleted,
+            tableName: table,
+            tableResult: result,
+            timestamp: DateTime.now(),
+          ),
+        );
+      }
+
+      if (!_cancelRequested && remoteDb.isConnected) {
+        await _processCommandsInternal();
+      }
+
+      if (_cancelRequested) {
+        _setStatus(SyncStatus.idle);
+        _emit(
+          SyncEvent(
+            type: SyncEventType.syncCancelled,
+            message: 'Synchronization cancelled',
+            timestamp: DateTime.now(),
+          ),
+        );
+        return results;
+      }
+
+      if (!hadErrors) {
+        _lastSyncTime = DateTime.now();
+      }
+      _setStatus(hadErrors ? SyncStatus.error : SyncStatus.success);
+      _emit(
+        SyncEvent(
+          type: hadErrors
+              ? SyncEventType.syncFailed
+              : SyncEventType.syncCompleted,
+          message: hadErrors
+              ? 'Synchronization finished with errors'
+              : 'Synchronization completed',
+          timestamp: DateTime.now(),
+        ),
+      );
+      return results;
+    } on Object catch (error) {
+      _setStatus(SyncStatus.error);
+      final syncError = SyncError.fromObject(error);
+      _emit(
+        SyncEvent(
+          type: SyncEventType.syncFailed,
+          error: syncError,
+          message: syncError.message,
+          timestamp: DateTime.now(),
+        ),
+      );
+      rethrow;
+    }
+  }
+
+  Future<void> _pullTable(String table, SyncTableResult result) async {
+    final since = _cursors[table] ?? DateTime.fromMillisecondsSinceEpoch(0);
+    final tableConfig = config.configFor(table);
+    final pageSize = config.batchSizeFor(table);
+    final remote = remoteDb;
+    var maxSeen = since;
+    var pageSince = since;
+    String? afterId;
+    var offset = 0;
+
+    for (var page = 0; page < _maxPagesPerPull; page++) {
+      if (_disposed || _cancelRequested || !remoteDb.isConnected) break;
+      final List<Map<String, dynamic>> batch;
+      if (remote is KeysetRemoteDatabase) {
+        batch = await _withTimeout(
+          remote.getChangesAfter(
+            table,
+            pageSince,
+            limit: pageSize,
+            afterId: afterId,
+            columns: tableConfig.columns,
+          ),
+          table,
+        );
+      } else {
+        batch = await _withTimeout(
+          remote.getChangesSince(
+            table,
+            since,
+            limit: pageSize,
+            offset: offset,
+            columns: tableConfig.columns,
+          ),
+          table,
+        );
+      }
+      DateTime? lastBatchTime;
+      String? lastBatchId;
+      for (final row in batch) {
+        if (_disposed || _cancelRequested) break;
+        await _applyRemoteRow(table, row, result: result);
+        final updatedAt = _parseDateTime(
+          row['updated_at'] ?? row['deleted_at'],
+        );
+        if (updatedAt != null) {
+          lastBatchTime = updatedAt;
+          if (updatedAt.isAfter(maxSeen)) {
+            maxSeen = updatedAt;
+          }
+        }
+        final rowId = row['id']?.toString();
+        if (rowId != null && rowId.isNotEmpty) {
+          lastBatchId = rowId;
+        }
+      }
+      if (batch.length < pageSize || _cancelRequested || _disposed) break;
+      if (remote is KeysetRemoteDatabase &&
+          lastBatchTime != null &&
+          lastBatchId != null) {
+        if (lastBatchTime == pageSince && lastBatchId == afterId) {
+          break;
+        }
+        pageSince = lastBatchTime;
+        afterId = lastBatchId;
+      } else {
+        offset += batch.length;
+      }
+    }
+
+    if (!_cancelRequested && !_disposed && maxSeen.isAfter(since)) {
+      _cursors[table] = maxSeen;
+    }
+  }
+
+  Future<void> _applyRemoteRow(
+    String table,
+    Map<String, dynamic> rawRow, {
+    SyncTableResult? result,
+  }) async {
+    final tableConfig = config.configFor(table);
+    final transform =
+        tableConfig.afterDownload ?? config.afterDownloadTransforms?[table];
+    var row = Map<String, dynamic>.from(rawRow);
+    if (transform != null) {
+      final transformed = transform(Map<String, dynamic>.from(row));
+      row = {
+        ...transformed,
+        'id': row['id'],
+        'updated_at': row['updated_at'],
+        'deleted_at': row['deleted_at'],
+      };
+    }
+
+    final remoteId = row['id']?.toString();
+    if (remoteId == null || remoteId.isEmpty) return;
+    final remoteUpdatedAt = _parseDateTime(
+      row['updated_at'] ?? row['deleted_at'],
+    );
+    final remoteDeleted =
+        row['deleted_at'] != null || row['_is_deleted'] == true;
+
+    var mapping =
+        await localDb.getSyncRecordByRemoteId(table, remoteId) ??
+        await localDb.getSyncRecord(table, remoteId);
+    if (mapping == null) {
+      if (remoteDeleted) return;
+      await localDb.applyRemoteRecord(table, row);
+      result?.downloaded++;
+      return;
+    }
+    if (mapping.localId != remoteId) {
+      mapping = mapping.copyWith(remoteId: remoteId);
+    }
+
+    final localRow = await localDb.getById(
+      table,
+      mapping.localId,
+      includeDeleted: true,
+    );
+    final localDeleted =
+        mapping.isDeleted ||
+        (localRow != null && localRow['deleted_at'] != null);
+    final localDirty = mapping.isDirty || localDeleted;
+    if (remoteUpdatedAt != null &&
+        !remoteUpdatedAt.isAfter(mapping.localUpdatedAt) &&
+        !remoteDeleted) {
+      return;
+    }
+
+    if (!localDirty && !remoteDeleted && !_rowsDiffer(localRow, row)) {
+      // Echo of a row this client just uploaded; do not reapply or loop.
+      return;
+    }
+
+    if (!localDirty) {
+      if (remoteDeleted) {
+        await localDb.hardDelete(table, mapping.localId);
+        result?.deleted++;
+      } else {
+        await localDb.applyRemoteRecord(table, row, mapping: mapping);
+        result?.downloaded++;
+      }
+      return;
+    }
+
+    final conflict = Conflict(
+      id:
+          '${table}_${mapping.localId}_'
+          '${remoteUpdatedAt?.millisecondsSinceEpoch ?? 0}',
+      tableName: table,
+      localId: mapping.localId,
+      remoteId: remoteId,
+      type: remoteDeleted
+          ? ConflictType.updateDelete
+          : localDeleted
+          ? ConflictType.deleteUpdate
+          : ConflictType.updateUpdate,
+      localData: localRow ?? const <String, dynamic>{},
+      remoteData: row,
+      localUpdatedAt: _parseDateTime(localRow?['updated_at']),
+      remoteUpdatedAt: remoteUpdatedAt,
+      detectedAt: DateTime.now(),
+      suggestedResolution: config.resolutionFor(table),
+    );
+    result?.conflictsDetected++;
+    final resolution = _resolveStrategy(table, conflict);
+    _emit(
+      SyncEvent(
+        type: SyncEventType.conflictDetected,
+        tableName: table,
+        conflict: conflict.copyWith(suggestedResolution: resolution),
+        timestamp: DateTime.now(),
+      ),
+    );
+
+    final effective = _effectiveResolution(
+      resolution: resolution,
+      remoteDeleted: remoteDeleted,
+      remoteUpdatedAt: remoteUpdatedAt,
+      localUpdatedAt: _parseDateTime(localRow?['updated_at']),
+    );
+    if (effective == ConflictResolution.manual) {
+      _deferredConflictKeys.add(_conflictKey(table, mapping.localId));
+    } else {
+      result?.conflictsResolved++;
+      await _applyResolution(
+        conflict.copyWith(suggestedResolution: resolution),
+        effective,
+        mapping: mapping,
+        result: result,
+      );
+    }
+  }
+
+  /// Applies a manually chosen [resolution] to a previously detected [conflict].
+  ///
+  /// Emits `conflictResolved`. When the chosen strategy leaves local changes
+  /// dirty, call [pushTable] afterwards to upload the resolved row.
+  Future<void> resolveConflict(
+    Conflict conflict,
+    ConflictResolution resolution,
+  ) => _serialized(() async {
+    if (resolution == ConflictResolution.manual) {
+      throw ArgumentError.value(
+        resolution,
+        'resolution',
+        'Choose clientWins, serverWins, lastWriteWins or merge',
+      );
+    }
+    if (_disposed) return;
+    _deferredConflictKeys.remove(
+      _conflictKey(conflict.tableName, conflict.localId),
+    );
+    final effective = _effectiveResolution(
+      resolution: resolution,
+      remoteDeleted:
+          conflict.type == ConflictType.updateDelete ||
+          conflict.remoteData['deleted_at'] != null,
+      remoteUpdatedAt: conflict.remoteUpdatedAt,
+      localUpdatedAt: conflict.localUpdatedAt,
+    );
+    await _applyResolution(
+      conflict.copyWith(suggestedResolution: resolution),
+      effective,
+    );
+  });
+
+  /// Restores persisted per-table cursors from an external storage adapter.
+  Future<void> restoreCursors(Map<String, DateTime> cursors) =>
+      _serialized(() async {
+        for (final entry in cursors.entries) {
+          if (!config.tables.contains(entry.key)) continue;
+          final existing = _cursors[entry.key];
+          if (existing == null || entry.value.isAfter(existing)) {
+            _cursors[entry.key] = entry.value;
+            await _persistCursor(entry.key);
+          }
+        }
+      });
+
+  Future<void> _applyResolution(
+    Conflict conflict,
+    ConflictResolution effective, {
+    SyncRecord? mapping,
+    SyncTableResult? result,
+  }) async {
+    final table = conflict.tableName;
+    final tableConfig = config.configFor(table);
+    final now = DateTime.now();
+    final resolvedMapping =
+        mapping ??
+        await localDb.getSyncRecord(table, conflict.localId) ??
+        SyncRecord(
+          tableName: table,
+          localId: conflict.localId,
+          localUpdatedAt: conflict.localUpdatedAt ?? now,
+          createdAt: now,
+        );
+    final remoteDeleted =
+        conflict.type == ConflictType.updateDelete ||
+        conflict.remoteData['deleted_at'] != null ||
+        conflict.remoteData['_is_deleted'] == true;
+    final remoteId = conflict.remoteId ?? conflict.remoteData['id']?.toString();
+    final remoteUpdatedAt = conflict.remoteUpdatedAt;
+
+    switch (effective) {
+      case ConflictResolution.clientWins:
+        await localDb.saveSyncRecord(
+          resolvedMapping.copyWith(
+            remoteId: remoteId,
+            remoteUpdatedAt: remoteUpdatedAt ?? resolvedMapping.remoteUpdatedAt,
+            isDirty: true,
+            isDeleted: resolvedMapping.isDeleted,
+          ),
+        );
+      case ConflictResolution.serverWins:
+        if (remoteDeleted) {
+          await localDb.hardDelete(table, resolvedMapping.localId);
+          result?.deleted++;
+        } else {
+          await localDb.applyRemoteRecord(
+            table,
+            conflict.remoteData,
+            mapping: resolvedMapping.copyWith(remoteId: remoteId),
+          );
+          result?.downloaded++;
+        }
+      case ConflictResolution.lastWriteWins:
+      case ConflictResolution.manual:
+        // Normalized or deferred before _applyResolution is called.
+        break;
+      case ConflictResolution.merge:
+        if (remoteDeleted) {
+          await localDb.hardDelete(table, resolvedMapping.localId);
+          result?.deleted++;
+        } else {
+          final merged = ConflictMerger.merge(
+            local: conflict.localData,
+            remote: conflict.remoteData,
+            localPriorityFields: tableConfig.localPriorityFields,
+          );
+          final wasLocallyDeleted =
+              resolvedMapping.isDeleted ||
+              conflict.localData['deleted_at'] != null;
+          if (wasLocallyDeleted) {
+            await localDb.insert(table, {
+              ...merged,
+              'id': resolvedMapping.localId,
+            });
+          } else {
+            await localDb.update(table, resolvedMapping.localId, merged);
+          }
+          await localDb.saveSyncRecord(
+            resolvedMapping.copyWith(
+              remoteId: remoteId,
+              isDirty: true,
+              isDeleted: false,
+              remoteUpdatedAt: remoteUpdatedAt,
+              localUpdatedAt: now,
+            ),
+          );
+        }
+    }
+
+    _emit(
+      SyncEvent(
+        type: SyncEventType.conflictResolved,
+        tableName: table,
+        conflict: conflict.copyWith(isResolved: true, resolution: effective),
+        timestamp: DateTime.now(),
+      ),
+    );
+  }
+
+  ConflictResolution _effectiveResolution({
+    required ConflictResolution resolution,
+    required bool remoteDeleted,
+    required DateTime? remoteUpdatedAt,
+    required DateTime? localUpdatedAt,
+  }) {
+    if (resolution != ConflictResolution.lastWriteWins) return resolution;
+    return remoteDeleted ||
+            (remoteUpdatedAt != null &&
+                (localUpdatedAt == null ||
+                    remoteUpdatedAt.isAfter(localUpdatedAt)))
+        ? ConflictResolution.serverWins
+        : ConflictResolution.clientWins;
+  }
+
+  Future<void> _pushTable(String table, SyncTableResult result) async {
+    final pending = await changeTracker.getPendingChanges(table);
+    final eligible = <Map<String, dynamic>>[];
+    for (final row in pending) {
+      final localId = row['id'].toString();
+      if (!_deferredConflictKeys.contains(_conflictKey(table, localId))) {
+        eligible.add(row);
+      }
+    }
+
+    final remote = remoteDb;
+    if (config.batchPushEnabled && remote is BatchRemoteDatabase) {
+      final deletes = <Map<String, dynamic>>[];
+      final upserts = <Map<String, dynamic>>[];
+      for (final row in eligible) {
+        final isDeleted =
+            row['_is_deleted'] == true || row['deleted_at'] != null;
+        if (isDeleted) {
+          deletes.add(row);
+        } else {
+          upserts.add(row);
+        }
+      }
+      final chunkSize = config.batchSizeFor(table);
+      for (var i = 0; i < upserts.length; i += chunkSize) {
+        if (_disposed || _cancelRequested || !remoteDb.isConnected) break;
+        final chunk = upserts.sublist(i, min(i + chunkSize, upserts.length));
+        try {
+          final payloads = chunk
+              .map((row) => _prepareUploadPayload(table, row))
+              .toList();
+          final remoteIds = await _withTimeout(
+            remote.upsertBatch(table, payloads),
+            table,
+          );
+          final now = DateTime.now();
+          for (var j = 0; j < chunk.length; j++) {
+            final row = chunk[j];
+            final localId = row['id'].toString();
+            final remoteId = j < remoteIds.length ? remoteIds[j] : localId;
+            final mapping = await localDb.getSyncRecord(table, localId);
+            await localDb.saveSyncRecord(
+              (mapping ??
+                      SyncRecord(
+                        tableName: table,
+                        localId: localId,
+                        localUpdatedAt: now,
+                        createdAt: now,
+                      ))
+                  .copyWith(
+                    remoteId: remoteId,
+                    localUpdatedAt:
+                        _parseDateTime(payloads[j]['updated_at']) ?? now,
+                    remoteUpdatedAt: now,
+                    isDirty: false,
+                    isDeleted: false,
+                  ),
+            );
+            result.uploaded++;
+          }
+        } on Object {
+          // Fall back to row-by-row upload so failed rows enter the retry queue.
+          for (final row in chunk) {
+            if (_disposed || _cancelRequested || !remoteDb.isConnected) break;
+            await _pushSingleRow(table, row, result);
+          }
+        }
+      }
+      for (final row in deletes) {
+        if (_disposed || _cancelRequested || !remoteDb.isConnected) break;
+        await _pushSingleRow(table, row, result);
+      }
+      return;
+    }
+
+    for (final row in eligible) {
+      if (_disposed || _cancelRequested || !remoteDb.isConnected) break;
+      await _pushSingleRow(table, row, result);
+    }
+  }
+
+  Future<void> _pushSingleRow(
+    String table,
+    Map<String, dynamic> row,
+    SyncTableResult result,
+  ) async {
+    try {
+      await _uploadRow(table, row, result);
+    } on Object catch (error) {
+      final syncError = SyncError.fromObject(error, tableName: table);
+      result.errors.add(syncError.toString());
+      await _enqueueFailedUpload(table, row, syncError);
+      _emit(
+        SyncEvent(
+          type: SyncEventType.syncFailed,
+          tableName: table,
+          error: syncError,
+          message: syncError.message,
+          timestamp: DateTime.now(),
+        ),
+      );
+      if (_isFatal(syncError.code)) rethrow;
+    }
+  }
+
+  Map<String, dynamic> _prepareUploadPayload(
+    String table,
+    Map<String, dynamic> row,
+  ) {
+    final localId = row['id'].toString();
+    final tableConfig = config.configFor(table);
+    final transform =
+        tableConfig.beforeUpload ?? config.beforeUploadTransforms?[table];
+    final payload = Map<String, dynamic>.from(row)
+      ..removeWhere((key, _) => key.startsWith('_'));
+    if (transform != null) {
+      final transformed = transform(Map<String, dynamic>.from(payload));
+      payload
+        ..clear()
+        ..addAll(transformed)
+        ..['id'] = localId
+        ..['updated_at'] = row['updated_at']
+        ..['deleted_at'] = row['deleted_at'];
+    }
+    return payload;
+  }
+
+  Future<void> _uploadRow(
+    String table,
+    Map<String, dynamic> row,
+    SyncTableResult result,
+  ) async {
+    final localId = row['id'].toString();
+    final payload = _prepareUploadPayload(table, row);
+    final mapping = await localDb.getSyncRecord(table, localId);
+    final isDeleted = row['_is_deleted'] == true || row['deleted_at'] != null;
+
+    if (isDeleted) {
+      final remoteId = mapping?.remoteId;
+      if (remoteId != null) {
+        await _withTimeout(remoteDb.delete(table, remoteId), table);
+        result.deleted++;
+      }
+      await localDb.hardDelete(table, localId);
+      return;
+    }
+
+    String remoteId;
+    final knownRemoteId = mapping?.remoteId;
+    if (knownRemoteId == null) {
+      try {
+        remoteId = await _withTimeout(
+          remoteDb.insert(table, payload, idempotencyKey: localId),
+          table,
+        );
+      } on Object catch (_) {
+        // Idempotent recovery: if a previous insert succeeded but its response
+        // was lost, adopt the existing remote row instead of duplicating it.
+        final existing = await remoteDb.getById(table, localId);
+        if (existing == null) rethrow;
+        remoteId = existing['id'].toString();
+      }
+    } else {
+      final affected = await _withTimeout(
+        remoteDb.update(table, knownRemoteId, payload, idempotencyKey: localId),
+        table,
+      );
+      if (affected == 0) {
+        // Remote row disappeared; recreate it with the known key.
+        remoteId = await _withTimeout(
+          remoteDb.insert(table, {
+            ...payload,
+            'id': knownRemoteId,
+          }, idempotencyKey: knownRemoteId),
+          table,
+        );
+      } else {
+        remoteId = knownRemoteId;
+      }
+    }
+
+    final now = DateTime.now();
+    await localDb.saveSyncRecord(
+      (mapping ??
+              SyncRecord(
+                tableName: table,
+                localId: localId,
+                localUpdatedAt: now,
+                createdAt: now,
+              ))
+          .copyWith(
+            remoteId: remoteId,
+            localUpdatedAt: _parseDateTime(payload['updated_at']) ?? now,
+            remoteUpdatedAt: now,
+            isDirty: false,
+            isDeleted: false,
+          ),
+    );
+    result.uploaded++;
+  }
+
+  Future<void> _enqueueFailedUpload(
+    String table,
+    Map<String, dynamic> row,
+    SyncError error,
+  ) async {
+    final localId = row['id'].toString();
+    final isDeleted = row['_is_deleted'] == true || row['deleted_at'] != null;
+    final mapping = await localDb.getSyncRecord(table, localId);
+    final type = isDeleted
+        ? SyncOperationType.delete
+        : mapping?.remoteId == null
+        ? SyncOperationType.insert
+        : SyncOperationType.update;
+    final id = '${table}_${localId}_${type.name}';
+    final existing = queue.pendingOperations
+        .where((op) => op.id == id)
+        .firstOrNull;
+    final retryCount = existing?.retryCount ?? 0;
+    final operation = SyncOperation(
+      id: id,
+      tableName: table,
+      type: type,
+      data: isDeleted ? null : _prepareUploadPayload(table, row),
+      localId: localId,
+      remoteId: mapping?.remoteId,
+      createdAt: existing?.createdAt ?? DateTime.now(),
+      retryCount: retryCount,
+      lastError: error.message,
+      notBefore: DateTime.now().add(_backoff(retryCount + 1)),
+      idempotencyKey: mapping?.remoteId ?? localId,
+    );
+    await queue.enqueue(operation);
+    if (mapping != null) {
+      await localDb.saveSyncRecord(mapping.copyWith(lastError: error.message));
+    }
+    _emit(
+      SyncEvent(
+        type: SyncEventType.operationQueued,
+        tableName: table,
+        error: error,
+        message: 'Queued $id',
+        timestamp: DateTime.now(),
+      ),
+    );
+  }
+
+  Future<String?> _executeOperation(SyncOperation operation) async {
+    switch (operation.type) {
+      case SyncOperationType.insert:
+        return _withTimeout(
+          remoteDb.insert(
+            operation.tableName,
+            operation.data ?? const <String, dynamic>{},
+            idempotencyKey: operation.idempotencyKey,
+          ),
+          operation.tableName,
+        );
+      case SyncOperationType.update:
+        if (operation.remoteId == null) {
+          throw SyncError(
+            'Update operation ${operation.id} has no remoteId',
+            code: SyncErrorCode.schema,
+            tableName: operation.tableName,
+          );
+        }
+        await _withTimeout(
+          remoteDb.update(
+            operation.tableName,
+            operation.remoteId!,
+            operation.data ?? const <String, dynamic>{},
+            idempotencyKey: operation.idempotencyKey,
+          ),
+          operation.tableName,
+        );
+        return operation.remoteId;
+      case SyncOperationType.delete:
+        if (operation.remoteId == null) {
+          throw SyncError(
+            'Delete operation ${operation.id} has no remoteId',
+            code: SyncErrorCode.schema,
+            tableName: operation.tableName,
+          );
+        }
+        await _withTimeout(
+          remoteDb.delete(operation.tableName, operation.remoteId!),
+          operation.tableName,
+        );
+        return operation.remoteId;
+    }
+  }
+
+  Future<void> _markMappingCleanIfUnchanged(
+    SyncOperation operation, {
+    String? resolvedRemoteId,
+  }) async {
+    if (operation.localId == null) return;
+    final mapping = await localDb.getSyncRecord(
+      operation.tableName,
+      operation.localId!,
+    );
+    if (mapping == null || !mapping.isDirty) return;
+    final opUpdatedAt = _parseDateTime(operation.data?['updated_at']);
+    if (opUpdatedAt != null && mapping.localUpdatedAt.isAfter(opUpdatedAt)) {
+      // The user edited the row again while the operation was queued.
+      return;
+    }
+    await localDb.saveSyncRecord(
+      mapping.copyWith(
+        isDirty: false,
+        remoteUpdatedAt: DateTime.now(),
+        remoteId: mapping.remoteId ?? resolvedRemoteId ?? operation.remoteId,
+      ),
+    );
+  }
+
+  Future<T> _withTimeout<T>(Future<T> future, String tableName) =>
+      future.timeout(
+        config.syncTimeout,
+        onTimeout: () => throw SyncError(
+          'Remote request timed out after ${config.syncTimeout.inSeconds}s',
+          code: SyncErrorCode.timeout,
+          tableName: tableName,
+        ),
+      );
+
+  ConflictResolution _resolveStrategy(String table, Conflict conflict) {
+    final tableConfig = config.configFor(table);
+    final custom =
+        tableConfig.customConflictResolver ??
+        config.customConflictResolvers?[table];
+    if (custom != null) return custom(conflict);
+    final tableResolution = tableConfig.conflictResolution;
+    if (tableResolution != null) return tableResolution;
+    return conflictResolver.resolve(conflict);
+  }
+
+  Future<void> _persistCursor(String table) async {
+    final cursor = _cursors[table];
+    if (cursor != null) {
+      await localDb.setMeta(
+        '$_cursorPrefix$table',
+        cursor.toUtc().toIso8601String(),
+      );
+    }
+  }
+
+  DateTime? _parseCursor(String? raw) {
+    if (raw == null) return null;
+    final asInt = int.tryParse(raw);
+    if (asInt != null) {
+      return DateTime.fromMillisecondsSinceEpoch(asInt);
+    }
+    return DateTime.tryParse(raw);
+  }
+
+  // Status changes are accompanied by broadcast events via _emit.
+  // ignore: use_setters_to_change_properties
+  void _setStatus(SyncStatus status) {
+    _status = status;
+  }
+
+  void _emit(SyncEvent event) {
+    try {
+      config.logger?.call(event);
+    } on Object {
+      // A failing diagnostic sink must never break synchronization.
+    }
+    if (!_eventController.isClosed) {
+      _eventController.add(event);
+    }
+  }
+
+  bool _shouldPull(String table) =>
+      config.configFor(table).direction != SyncDirection.pushOnly;
+
+  bool _shouldPush(String table) =>
+      config.configFor(table).direction != SyncDirection.pullOnly;
+
+  bool _isFatal(SyncErrorCode code) =>
+      code == SyncErrorCode.auth ||
+      code == SyncErrorCode.permission ||
+      code == SyncErrorCode.schema;
+
+  Duration _backoff(int attempt) {
+    final ms =
+        config.retryBaseDelay.inMilliseconds * pow(2, attempt - 1).toInt();
+    final capped = min(ms, config.retryMaxDelay.inMilliseconds);
+    final jitter = _jitter.nextInt((capped * 0.2).clamp(1, 100000).toInt());
+    return Duration(milliseconds: capped + jitter);
+  }
+
+  bool _rowsDiffer(Map<String, dynamic>? local, Map<String, dynamic> remote) {
+    if (local == null) return true;
+    final keys = <String>{
+      ...local.keys.where((key) => !key.startsWith('_')),
+      ...remote.keys.where((key) => !key.startsWith('_')),
+    }..removeAll({'updated_at', 'deleted_at'});
+    for (final key in keys) {
+      if (!_valuesEqual(local[key], remote[key])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _valuesEqual(Object? a, Object? b) {
+    if (a == b) return true;
+    if (a == null || b == null) return false;
+    // SQLite stores booleans as 0/1 while remote databases (such as Postgres)
+    // return native bool values.
+    if (a is bool && b is num) return (a ? 1 : 0) == b;
+    if (b is bool && a is num) return (b ? 1 : 0) == a;
+    if (a is num && b is num) return a.toDouble() == b.toDouble();
+    if (a is DateTime && b is DateTime) {
+      return a.microsecondsSinceEpoch == b.microsecondsSinceEpoch;
+    }
+    return false;
+  }
+
+  DateTime? _parseDateTime(Object? value) {
+    if (value == null) return null;
+    if (value is DateTime) return value;
+    if (value is num) {
+      return DateTime.fromMillisecondsSinceEpoch(value.toInt());
+    }
+    final text = value.toString();
+    return int.tryParse(text) != null
+        ? DateTime.fromMillisecondsSinceEpoch(int.parse(text))
+        : DateTime.tryParse(text);
+  }
+}

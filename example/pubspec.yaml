@@ -1,0 +1,22 @@
+name: logixa_db_sync_example
+description: Example application demonstrating logixa_db_sync usage.
+publish_to: 'none'
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  logixa_db_sync:
+    path: ..
+  supabase_flutter: ^2.4.0
+
+dev_dependencies:
+  flutter_lints: ^5.0.0
+  flutter_test:
+    sdk: flutter
+  very_good_analysis: ^8.0.0
+
+flutter:
+  uses-material-design: true

@@ -1,0 +1,46 @@
+name: CI
+
+# Quality gate for logixa_db_sync.
+# Runs on every push and pull request: formatting, static analysis (package +
+# example), unit tests, and a publish dry-run.
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Flutter format, analyze, test, and archive check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: true
+      - name: Resolve dependencies
+        run: flutter pub get
+      - name: Resolve example dependencies
+        working-directory: example
+        run: flutter pub get
+      - name: Check Dart formatting
+        run: dart format --output=none --set-exit-if-changed lib test example/lib
+      - name: Analyze package
+        run: flutter analyze --fatal-infos
+      - name: Analyze example
+        working-directory: example
+        run: flutter analyze --fatal-infos
+      - name: Run tests
+        run: flutter test
+      - name: Validate pub archive
+        run: dart pub publish --dry-run

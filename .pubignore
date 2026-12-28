@@ -1,0 +1,11 @@
+.dart_tool/
+build/
+doc/
+example/.dart_tool/
+example/build/
+.idea/
+.github/
+*.iml
+*.zip
+evaluation_report.md
+development_roadmap.md
