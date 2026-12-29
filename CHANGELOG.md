@@ -1,6 +1,9 @@
 # Changelog
 
-## 3.1.1
+## 3.1.2
+
+> **Note on 3.1.1.** Version 3.1.1 was published to pub.dev before this work
+> was committed, so it contains none of the fixes below. They ship in 3.1.2.
 
 - **Fixed the `SyncConfig.forTables` parameter name in the README.** The
   configuration reference used `resolution` while the quick start used
