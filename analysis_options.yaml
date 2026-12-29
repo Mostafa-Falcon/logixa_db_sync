@@ -3,6 +3,17 @@ include: package:very_good_analysis/analysis_options.yaml
 analyzer:
   exclude:
     - build/**
+    # Flutter 3.47's AnalysisOptionsMigration (run by `flutter pub get`)
+    # unconditionally requires every platform exclude, whether or not the
+    # directory exists, and appends the missing ones to this file. That rewrite
+    # dirties the tree and makes `dart pub publish --dry-run` fail in CI, so the
+    # full list is declared up front.
+    - android/**
+    - ios/**
+    - web/**
+    - windows/**
+    - macos/**
+    - linux/**
     # `example/` is a separate package with its own pubspec and
     # analysis_options.yaml; CI analyzes it in its own step. Excluding it here
     # keeps `flutter analyze` (and the publish workflow) scoped to the library
