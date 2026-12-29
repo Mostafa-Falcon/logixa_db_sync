@@ -9,3 +9,8 @@ example/build/
 *.zip
 evaluation_report.md
 development_roadmap.md
+
+# Public API snapshot and its generator script are developer tooling, not
+# part of the published package archive.
+public_api.snapshot
+scripts/

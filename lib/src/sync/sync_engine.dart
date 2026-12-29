@@ -13,10 +13,13 @@ import 'package:logixa_db_sync/src/models/sync_operation.dart';
 import 'package:logixa_db_sync/src/models/sync_record.dart';
 import 'package:logixa_db_sync/src/models/sync_status.dart';
 import 'package:logixa_db_sync/src/models/sync_table_result.dart';
+import 'package:logixa_db_sync/src/models/sync_telemetry.dart';
 import 'package:logixa_db_sync/src/remote/remote_database.dart';
 import 'package:logixa_db_sync/src/sync/command_queue.dart';
 import 'package:logixa_db_sync/src/sync/conflict_resolver.dart';
+import 'package:logixa_db_sync/src/sync/dead_letter_store.dart';
 import 'package:logixa_db_sync/src/sync/sync_queue.dart';
+import 'package:logixa_db_sync/src/sync/sync_trace.dart';
 
 /// Custom executor for queued [SyncCommand] operations.
 typedef CommandHandler = Future<dynamic> Function(SyncCommand command);
@@ -60,6 +63,9 @@ class SyncEngine {
 
   /// Optional durable queue for RPC/business commands.
   final CommandQueue? commandQueue;
+
+  /// Store for operations/commands that exhausted retries or hit fatal errors.
+  late final DeadLetterStore deadLetters = DeadLetterStore(localDb);
 
   /// Resolves a temporary local identifier to its produced server id before
   /// replaying pending commands (implemented by the controller).
@@ -110,6 +116,7 @@ class SyncEngine {
   Future<void> initialize() async {
     await queue.load();
     await commandQueue?.load();
+    await deadLetters.load();
     for (final table in config.tables) {
       final raw = await localDb.getMeta('$_cursorPrefix$table');
       final parsed = _parseCursor(raw);
@@ -227,13 +234,7 @@ class SyncEngine {
     );
 
     if (change.type == RemoteChangeType.delete) {
-      final mapping = await localDb.getSyncRecordByRemoteId(
-        table,
-        change.recordId,
-      );
-      if (mapping != null) {
-        await localDb.hardDelete(table, mapping.localId);
-      }
+      await _applyRemoteDeletion(table, change.recordId);
       return;
     }
 
@@ -243,25 +244,83 @@ class SyncEngine {
       table,
     );
     if (row == null) {
-      final mapping = await localDb.getSyncRecordByRemoteId(
-        table,
-        change.recordId,
-      );
-      if (mapping != null) {
-        await localDb.hardDelete(table, mapping.localId);
-      }
+      // The row is gone remotely (hard delete or a soft delete hidden by RLS).
+      // This must go through conflict resolution: a dirty local row keeps the
+      // user's edit and is re-pushed, instead of being silently destroyed by a
+      // realtime event that can arrive out of order.
+      await _applyRemoteDeletion(table, change.recordId);
       return;
     }
     await _applyRemoteRow(table, row);
-    final remoteUpdatedAt = _parseDateTime(row['updated_at']);
-    if (remoteUpdatedAt != null) {
-      final current = _cursors[table];
-      if (current == null || remoteUpdatedAt.isAfter(current)) {
-        _cursors[table] = remoteUpdatedAt;
-        await _persistCursor(table);
-      }
+    final remoteUpdatedAt = _rowChangeTime(row);
+    final current = _cursors[table];
+    if (current == null || remoteUpdatedAt.isAfter(current)) {
+      _cursors[table] = remoteUpdatedAt;
+      await _persistCursor(table);
     }
   });
+
+  /// Applies a remote deletion (realtime delete or a row that vanished) using
+  /// the same conflict rules as a pull.
+  ///
+  /// A clean local row is removed; a row with pending local edits becomes an
+  /// `updateDelete` conflict and follows the table's conflict resolution, so a
+  /// realtime event can never silently discard unsynced work.
+  Future<void> _applyRemoteDeletion(String table, String remoteId) async {
+    final mapping = await localDb.getSyncRecordByRemoteId(table, remoteId);
+    if (mapping == null) return;
+    final localRow = await localDb.getById(
+      table,
+      mapping.localId,
+      includeDeleted: true,
+    );
+    final localDeleted =
+        mapping.isDeleted ||
+        (localRow != null && localRow['deleted_at'] != null);
+    final localDirty = mapping.isDirty || localDeleted;
+    if (!localDirty) {
+      await localDb.hardDelete(table, mapping.localId);
+      return;
+    }
+    final remoteDeletedAt = DateTime.now();
+    final conflict = Conflict(
+      id: '${table}_${mapping.localId}_${remoteDeletedAt.millisecondsSinceEpoch}',
+      tableName: table,
+      localId: mapping.localId,
+      remoteId: remoteId,
+      type: ConflictType.updateDelete,
+      localData: localRow ?? const <String, dynamic>{},
+      remoteData: const <String, dynamic>{},
+      localUpdatedAt: _parseDateTime(localRow?['updated_at']),
+      remoteUpdatedAt: remoteDeletedAt,
+      detectedAt: DateTime.now(),
+      suggestedResolution: config.resolutionFor(table),
+    );
+    final resolution = _resolveStrategy(table, conflict);
+    _emit(
+      SyncEvent(
+        type: SyncEventType.conflictDetected,
+        tableName: table,
+        conflict: conflict.copyWith(suggestedResolution: resolution),
+        timestamp: DateTime.now(),
+      ),
+    );
+    final effective = _effectiveResolution(
+      resolution: resolution,
+      remoteDeleted: true,
+      remoteUpdatedAt: remoteDeletedAt,
+      localUpdatedAt: _parseDateTime(localRow?['updated_at']),
+    );
+    if (effective == ConflictResolution.manual) {
+      _deferredConflictKeys.add(_conflictKey(table, mapping.localId));
+      return;
+    }
+    await _applyResolution(
+      conflict.copyWith(suggestedResolution: resolution),
+      effective,
+      mapping: mapping,
+    );
+  }
 
   /// Drains eligible operations from the durable queue with exponential
   /// backoff, without blocking the caller.
@@ -305,6 +364,15 @@ class SyncEngine {
         );
         final nextAttempts = operation.retryCount + 1;
         if (nextAttempts >= config.maxRetries || _isFatal(syncError.code)) {
+          // Preserve the failed operation instead of deleting it: a dropped
+          // row would otherwise vanish from the queue with no trace.
+          await deadLetters.recordOperation(
+            operation.copyWith(
+              retryCount: nextAttempts,
+              lastError: syncError.message,
+            ),
+            syncError,
+          );
           await queue.removeOperation(operation.id);
           _emit(
             SyncEvent(
@@ -312,7 +380,8 @@ class SyncEngine {
               tableName: operation.tableName,
               error: syncError,
               message:
-                  'Operation ${operation.id} dropped: ${syncError.message}',
+                  'Operation ${operation.id} moved to dead letters: '
+                  '${syncError.message}',
               timestamp: DateTime.now(),
             ),
           );
@@ -367,13 +436,23 @@ class SyncEngine {
         final syncError = SyncError.fromObject(error);
         final nextAttempts = command.retryCount + 1;
         if (nextAttempts >= config.maxRetries || _isFatal(syncError.code)) {
+          // Preserve the failed command instead of deleting it so the host
+          // application can inspect or replay it.
+          await deadLetters.recordCommand(
+            command.copyWith(
+              retryCount: nextAttempts,
+              lastError: syncError.message,
+            ),
+            syncError,
+          );
           await target.remove(command.id);
           _emit(
             SyncEvent(
               type: SyncEventType.syncFailed,
               error: syncError,
               message:
-                  'Command ${command.commandName} (${command.id}) dropped: ${syncError.message}',
+                  'Command ${command.commandName} (${command.id}) moved to '
+                  'dead letters: ${syncError.message}',
               timestamp: DateTime.now(),
             ),
           );
@@ -584,7 +663,11 @@ class SyncEngine {
   Future<Map<String, SyncTableResult>> _runSyncPass(List<String> tables) async {
     _activeSyncCount++;
     try {
-      return await _performSync(tables);
+      return await lxTraceAsync(
+        'LxDBSync.pass',
+        () => _performSync(tables),
+        args: <String, Object?>{'tables': tables.length},
+      );
     } finally {
       _activeSyncCount--;
     }
@@ -615,16 +698,18 @@ class SyncEngine {
         );
         final result = SyncTableResult(tableName: table);
         try {
-          if (_shouldPull(table)) {
-            await _pullTable(table, result);
-            await _persistCursor(table);
-          }
-          if (!_cancelRequested && _shouldPush(table)) {
-            await _pushTable(table, result);
-          }
-          if (!_cancelRequested && remoteDb.isConnected) {
-            await _processQueueInternal(tableName: table);
-          }
+          await lxTraceAsync('LxDBSync.table', () async {
+            if (_shouldPull(table)) {
+              await _pullTable(table, result);
+              await _persistCursor(table);
+            }
+            if (!_cancelRequested && _shouldPush(table)) {
+              await _pushTable(table, result);
+            }
+            if (!_cancelRequested && remoteDb.isConnected) {
+              await _processQueueInternal(tableName: table);
+            }
+          }, args: <String, Object?>{'table': table});
         } on Object catch (error) {
           hadErrors = true;
           final syncError = SyncError.fromObject(error, tableName: table);
@@ -641,6 +726,10 @@ class SyncEngine {
           if (_isFatal(syncError.code)) rethrow;
         }
         results[table] = result;
+        // Per-row upload failures are recorded on the table result rather than
+        // thrown, so a pass where a push failed used to be reported as a clean
+        // `success` — hiding the failure from `status` and `lastSyncTime`.
+        if (result.hasErrors) hadErrors = true;
         _emit(
           SyncEvent(
             type: SyncEventType.tableSyncCompleted,
@@ -739,14 +828,13 @@ class SyncEngine {
       for (final row in batch) {
         if (_disposed || _cancelRequested) break;
         await _applyRemoteRow(table, row, result: result);
-        final updatedAt = _parseDateTime(
-          row['updated_at'] ?? row['deleted_at'],
-        );
-        if (updatedAt != null) {
-          lastBatchTime = updatedAt;
-          if (updatedAt.isAfter(maxSeen)) {
-            maxSeen = updatedAt;
-          }
+        // Advance the cursor on the same key the remote query pages by
+        // (`deleted_at`, falling back to `updated_at`), so a soft delete that
+        // lands after the last edit is never skipped on the next page.
+        final updatedAt = _rowChangeTime(row);
+        lastBatchTime = updatedAt;
+        if (updatedAt.isAfter(maxSeen)) {
+          maxSeen = updatedAt;
         }
         final rowId = row['id']?.toString();
         if (rowId != null && rowId.isNotEmpty) {
@@ -793,9 +881,9 @@ class SyncEngine {
 
     final remoteId = row['id']?.toString();
     if (remoteId == null || remoteId.isEmpty) return;
-    final remoteUpdatedAt = _parseDateTime(
-      row['updated_at'] ?? row['deleted_at'],
-    );
+    // Same ordering key as the remote query: a soft delete carries the newer
+    // timestamp in `deleted_at`, so it must win over a stale `updated_at`.
+    final remoteUpdatedAt = _rowChangeTime(row);
     final remoteDeleted =
         row['deleted_at'] != null || row['_is_deleted'] == true;
 
@@ -821,9 +909,7 @@ class SyncEngine {
         mapping.isDeleted ||
         (localRow != null && localRow['deleted_at'] != null);
     final localDirty = mapping.isDirty || localDeleted;
-    if (remoteUpdatedAt != null &&
-        !remoteUpdatedAt.isAfter(mapping.localUpdatedAt) &&
-        !remoteDeleted) {
+    if (!remoteUpdatedAt.isAfter(mapping.localUpdatedAt) && !remoteDeleted) {
       return;
     }
 
@@ -846,7 +932,7 @@ class SyncEngine {
     final conflict = Conflict(
       id:
           '${table}_${mapping.localId}_'
-          '${remoteUpdatedAt?.millisecondsSinceEpoch ?? 0}',
+          '${remoteUpdatedAt.millisecondsSinceEpoch}',
       tableName: table,
       localId: mapping.localId,
       remoteId: remoteId,
@@ -1082,28 +1168,20 @@ class SyncEngine {
             remote.upsertBatch(table, payloads),
             table,
           );
-          final now = DateTime.now();
           for (var j = 0; j < chunk.length; j++) {
             final row = chunk[j];
             final localId = row['id'].toString();
             final remoteId = j < remoteIds.length ? remoteIds[j] : localId;
-            final mapping = await localDb.getSyncRecord(table, localId);
-            await localDb.saveSyncRecord(
-              (mapping ??
-                      SyncRecord(
-                        tableName: table,
-                        localId: localId,
-                        localUpdatedAt: now,
-                        createdAt: now,
-                      ))
-                  .copyWith(
-                    remoteId: remoteId,
-                    localUpdatedAt:
-                        _parseDateTime(payloads[j]['updated_at']) ?? now,
-                    remoteUpdatedAt: now,
-                    isDirty: false,
-                    isDeleted: false,
-                  ),
+            // Only clear the dirty flag when the local row has not been edited
+            // again while the batch request was in flight. Unconditionally
+            // writing `isDirty: false` would swallow that newer edit: the next
+            // pull would overwrite it with the server row and the change would
+            // be lost for good.
+            await _markUploadedRowClean(
+              table,
+              localId: localId,
+              remoteId: remoteId,
+              uploadedUpdatedAt: _parseDateTime(payloads[j]['updated_at']),
             );
             result.uploaded++;
           }
@@ -1228,24 +1306,79 @@ class SyncEngine {
       }
     }
 
+    await _markUploadedRowClean(
+      table,
+      localId: localId,
+      remoteId: remoteId,
+      uploadedUpdatedAt: _parseDateTime(payload['updated_at']),
+    );
+    result.uploaded++;
+  }
+
+  /// Records a successful upload for [localId] without losing concurrent edits.
+  ///
+  /// `SyncRecord.localUpdatedAt` deliberately keeps the last *applied remote*
+  /// timestamp (that is what conflict detection compares against), so it does
+  /// not move when the user edits a row. The row's own `updated_at` column is
+  /// the signal that does: a local edit or soft delete bumps it. We therefore
+  /// re-read the row and keep the mapping dirty when its `updated_at` is newer
+  /// than the timestamp that was actually uploaded.
+  ///
+  /// Without this check an edit made while the request was in flight was
+  /// marked clean and the next pull overwrote it with the server row.
+  ///
+  /// A row deleted locally while the upload was in flight is likewise kept
+  /// dirty so its deletion is pushed next.
+  Future<void> _markUploadedRowClean(
+    String table, {
+    required String localId,
+    required String remoteId,
+    required DateTime? uploadedUpdatedAt,
+  }) async {
     final now = DateTime.now();
+    final mapping = await localDb.getSyncRecord(table, localId);
+    final uploadedAt = uploadedUpdatedAt ?? now;
+    final row = await localDb.getById(table, localId, includeDeleted: true);
+    final rowUpdatedAt = _parseDateTime(row?['updated_at']);
+    final localDeleted =
+        row != null && row['deleted_at'] != null ||
+        (mapping?.isDeleted ?? false);
+    // A local edit bumps the row's `updated_at`; a soft delete sets both
+    // `updated_at` and `deleted_at`. Anything newer than what we sent means
+    // the row changed while the request was in flight.
+    final editedWhileInFlight =
+        localDeleted ||
+        (rowUpdatedAt != null && rowUpdatedAt.isAfter(uploadedAt));
+    if (editedWhileInFlight) {
+      // Keep the dirty flag: the local row is newer than what we uploaded.
+      await localDb.saveSyncRecord(
+        (mapping ??
+                SyncRecord(
+                  tableName: table,
+                  localId: localId,
+                  localUpdatedAt: uploadedAt,
+                  createdAt: now,
+                ))
+            .copyWith(remoteId: remoteId),
+      );
+      return;
+    }
     await localDb.saveSyncRecord(
       (mapping ??
               SyncRecord(
                 tableName: table,
                 localId: localId,
-                localUpdatedAt: now,
+                localUpdatedAt: uploadedAt,
                 createdAt: now,
               ))
           .copyWith(
             remoteId: remoteId,
-            localUpdatedAt: _parseDateTime(payload['updated_at']) ?? now,
+            localUpdatedAt: uploadedAt,
             remoteUpdatedAt: now,
             isDirty: false,
             isDeleted: false,
           ),
     );
-    result.uploaded++;
   }
 
   Future<void> _enqueueFailedUpload(
@@ -1415,6 +1548,7 @@ class SyncEngine {
     } on Object {
       // A failing diagnostic sink must never break synchronization.
     }
+    SyncTelemetry.emit(SyncTelemetry.fromSyncEvent(event));
     if (!_eventController.isClosed) {
       _eventController.add(event);
     }
@@ -1478,4 +1612,22 @@ class SyncEngine {
         ? DateTime.fromMillisecondsSinceEpoch(int.parse(text))
         : DateTime.tryParse(text);
   }
+
+  /// Timestamp that places [row] in the pull order.
+  ///
+  /// Mirrors the remote keyset query: rows are ordered by `deleted_at` first
+  /// and `updated_at` only as the fallback for live rows (a soft delete does
+  /// not bump `updated_at`). Taking `updated_at` first — as the engine used to
+  /// do — makes a soft-deleted row look older than the cursor that was just
+  /// advanced past its `deleted_at`, so the next page silently skips it.
+  ///
+  /// The returned value is always non-null so the cursor can advance on every
+  /// row; rows without either timestamp sort before every real timestamp.
+  DateTime _rowChangeTime(Map<String, dynamic> row) {
+    final deleted = _parseDateTime(row['deleted_at']);
+    if (deleted != null) return deleted;
+    return _parseDateTime(row['updated_at']) ?? _epoch;
+  }
+
+  static final DateTime _epoch = DateTime.fromMillisecondsSinceEpoch(0);
 }

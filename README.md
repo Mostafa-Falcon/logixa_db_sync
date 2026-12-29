@@ -1,5 +1,13 @@
 # logixa_db_sync
 
+<!-- LOGIXA:BADGES -->
+[![pub.dev](https://img.shields.io/pub/v/logixa_db_sync.svg)](https://pub.dev/packages/logixa_db_sync)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Dart](https://img.shields.io/badge/Dart-%5E3.13.0-0175C2?logo=dart)](https://dart.dev)
+[![Flutter](https://img.shields.io/badge/Flutter-%3E%3D3.24.0-02569B?logo=flutter)](https://flutter.dev)
+[![Logixa Digital Systems](https://img.shields.io/badge/Logixa-Digital%20Systems-111827?logo=github)](https://logixa-ds.vercel.app/)
+<!-- /LOGIXA:BADGES -->
+
 Offline-first, conflict-aware synchronization between a local SQLite database
 and a remote Supabase database for Flutter applications.
 
@@ -34,7 +42,7 @@ Changes.
 
 ```yaml
 dependencies:
-  logixa_db_sync: ^3.1.0
+  logixa_db_sync: ^3.1.1
   supabase_flutter: ^2.0.0
 ```
 
@@ -160,7 +168,7 @@ for (final conflict in controller.pendingConflicts) {
 ```dart
 SyncConfig.forTables(
   const ['tasks'],
-  resolution: ConflictResolution.lastWriteWins,
+  defaultConflictResolution: ConflictResolution.lastWriteWins,
   autoSyncInterval: const Duration(seconds: 30),
   maxRetries: 5,
   syncTimeout: const Duration(seconds: 60),
@@ -185,7 +193,17 @@ SyncConfig.forTables(
 );
 ```
 
+> **Two spellings, one behaviour.** `SyncConfig.forTables` accepts both
+> `resolution` and `defaultConflictResolution`. They are merged with a single
+> rule: if `resolution` is left at its default (`lastWriteWins`), the value of
+> `defaultConflictResolution` is used; otherwise `resolution` wins. Prefer
+> `defaultConflictResolution` — it is the field name on the resulting
+> `SyncConfig` object and matches the `TableSyncConfig.conflictResolution`
+> per-table override.
+
 - `columns`: pass explicit column names to avoid `select *`.
+- `maxRetries`: default `3`; the value above raises it for flaky networks.
+- `batchSize`: default `100` rows per push batch.
 - `backgroundSyncEnabled`: allows `controller.runBackgroundSync()` from the
   host app's own background worker; OS scheduling remains the app's choice.
 - `autoSyncInterval`: periodic timer stays active across successful passes and
@@ -221,7 +239,24 @@ final controller = SyncController(
 ```
 
 `AesGcmCryptoAdapter` stretches the key once with PBKDF2-HMAC-SHA256
-(100000 iterations) and uses a fresh 12-byte GCM nonce per message.
+(100000 iterations) and uses a fresh 12-byte GCM nonce per message. When no
+`salt` is supplied it generates a random 16-byte salt per instance; read it
+back from `adapter.salt` and persist it, then pass it to the next instance so
+the same key is derived:
+
+```dart
+final adapter = AesGcmCryptoAdapter(secretKey: passphrase);
+await secureStore.write('sync_salt', adapter.salt);
+// later
+final restored = AesGcmCryptoAdapter(
+  secretKey: passphrase,
+  salt: await secureStore.read('sync_salt'),
+);
+```
+
+Payloads sealed with the legacy fixed salt remain readable through
+`decryptWithLegacySalt(...)` so existing installs can migrate without losing
+their cached state.
 
 ## Migrations and cross-platform setup
 
@@ -296,6 +331,38 @@ print(stats.tableCursors);
 
 `SyncError.code` categorizes failures as `network`, `auth`, `permission`,
 `timeout`, `conflict`, `schema`, `cancelled`, or `unknown`.
+
+### Unified telemetry hook (`SyncTelemetry`)
+
+`SyncConfig.logger` is per-controller. For an app-wide pipeline, hook the
+static `SyncTelemetry.onEvent` once at startup. The sync engine and the
+controller emit an `LxSyncEvent` for every `SyncEventType`, with a stable
+`LxDBSync.<type>` name, a `kind` (`started`, `completed`, `failed`,
+`cancelled`, `conflict`, `lifecycle`) and a `toStructuredMap()` payload. The
+library never imports `logixa_logger`; a sink that throws is isolated and
+cannot interrupt a sync pass.
+
+```dart
+import 'package:logixa_db_sync/logixa_db_sync.dart';
+import 'package:logixa_logger/logixa_logger.dart';
+
+void installSyncTelemetry(LogixaLogger log) {
+  final telemetry = LxTelemetryBridge(log);
+  SyncTelemetry.onEvent = (event) {
+    telemetry.emit(
+      event.name,
+      level: event.error != null ? LogLevel.error : LogLevel.info,
+      context: event.toStructuredMap(),
+      error: event.error,
+    );
+  };
+}
+```
+
+With `logixa_ecosystem`, `LxSyncTelemetryAdapter` does the same mapping and
+maps `failed` → `error`, `cancelled` / `conflict` → `warn`, `lifecycle` →
+`debug`. See the [ecosystem guide](https://github.com/Mostafa-Falcon/logixa_ecosystem#readme)
+for the end-to-end wiring.
 
 ## Health, reset and bulk operations
 
@@ -373,21 +440,41 @@ cd example && flutter analyze && cd ..
 dart pub publish --dry-run
 ```
 
-## Like it? Get in touch
+<!-- LOGIXA:ECOSYSTEM -->
+## Part of the Logixa ecosystem
 
-If `logixa_db_sync` helps your project, please give the package a **like on pub.dev** — it supports the team and helps other developers find it.
+Every Logixa package is **standalone by default** — adopt only what you
+need. They are also designed to compose: no package depends on another,
+so you can mix and match freely without version lock-in.
 
-- **Like on pub.dev**: [pub.dev/packages/logixa_db_sync](https://pub.dev/packages/logixa_db_sync)
-- **Comments, issues or ideas**: [github.com/Mostafa-Falcon/logixa_db_sync/issues](https://github.com/Mostafa-Falcon/logixa_db_sync/issues)
-- **Contact the team**: [logixa-ds.vercel.app](https://logixa-ds.vercel.app/)
+| Package | Use it for |
+| :--- | :--- |
+| [`logixa_state`](https://pub.dev/packages/logixa_state) | Signals, BLoC, commands and Arabic i18n |
+| [`logixa_math`](https://pub.dev/packages/logixa_math) | ERP, payroll, finance and geodesy math |
+| [`logixa_logger`](https://pub.dev/packages/logixa_logger) | Structured, privacy-redacting telemetry |
+| [`logixa_design_system`](https://pub.dev/packages/logixa_design_system) | UI kit, theming and ERP widgets |
 
-Feedback is always welcome — report a bug, request a feature, or tell us how you use the package.
+Integrations are opt-in and live in the host app, not in the libraries:
+bridge `logixa_state` to `logixa_logger` through `LxStateEngine.observer`,
+and feed `logixa_db_sync` (`SyncTelemetry.onEvent` / `SyncConfig.logger`)
+and `logixa_math` (`LxMathTelemetry.onEvent`) into `logixa_logger` with
+`LxTelemetryBridge`. See the [ecosystem guide](https://github.com/Mostafa-Falcon/logixa_ecosystem#readme)
+for end-to-end wiring, including the `LogPipeline.minLevel` gotcha that
+silently drops `debug` records.
 
-## License
+<!-- /LOGIXA:ECOSYSTEM -->
+<!-- LOGIXA:FOOTER -->
+## License & changelog
 
-MIT. See [LICENSE](LICENSE).
+MIT — see the [LICENSE](LICENSE) file and the [CHANGELOG](CHANGELOG.md) for release history.
 
 ## Credits
 
-Developed by **Logixa Digital Systems** — Lead Architect: Eng. Mostafa Mousa
-(Abu Raheem). Homepage: [logixa-ds.vercel.app](https://logixa-ds.vercel.app/).
+Developed by **Logixa Digital Systems** — Lead Architect:
+Eng. Mostafa Mousa (أبو رحيم / Abu Raheem).
+
+- **Official showcase**: [logixa-ds.vercel.app](https://logixa-ds.vercel.app/)
+- **pub.dev**: [pub.dev/packages/logixa_db_sync](https://pub.dev/packages/logixa_db_sync)
+- **Source**: [github.com/Mostafa-Falcon/logixa_db_sync](https://github.com/Mostafa-Falcon/logixa_db_sync)
+
+<!-- /LOGIXA:FOOTER -->

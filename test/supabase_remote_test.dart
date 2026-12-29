@@ -80,11 +80,36 @@ void main() {
       expect(req.uri.queryParameters['limit'], '25');
       expect(
         req.uri.queryParameters['or'],
-        contains('and(updated_at.eq."2026-12-28T10:00:00.000Z",id.gt."t1")'),
+        '(deleted_at.gt."2026-12-28T10:00:00.000Z",'
+        'and(deleted_at.eq."2026-12-28T10:00:00.000Z",id.gt."t1"))',
       );
       expect(
         req.uri.queryParameters['order'],
-        'updated_at.asc.nullslast,id.asc.nullslast',
+        'deleted_at.asc.nullslast,id.asc.nullslast',
+      );
+    });
+
+    test('getChangesSince orders by deleted_at so soft deletes win', () async {
+      nextResponse = <Map<String, dynamic>>[];
+      final remote = SupabaseRemote(client);
+      addTearDown(remote.dispose);
+      await remote.connect();
+
+      await remote.getChangesSince(
+        'tasks',
+        DateTime.utc(2026, 12, 28, 10),
+        limit: 50,
+      );
+
+      final req = requests.single;
+      expect(
+        req.uri.queryParameters['or'],
+        '(updated_at.gt."2026-12-28T10:00:00.000Z",'
+        'deleted_at.gt."2026-12-28T10:00:00.000Z")',
+      );
+      expect(
+        req.uri.queryParameters['order'],
+        'deleted_at.asc.nullslast,id.asc.nullslast',
       );
     });
 

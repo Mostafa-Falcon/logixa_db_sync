@@ -52,16 +52,36 @@ List<int> _derivePbkdf2Bytes(_Pbkdf2Params params) {
 /// The encryption key is stretched once per adapter instance using
 /// PBKDF2-HMAC-SHA256, while every encryption uses a fresh 12-byte GCM nonce.
 /// Encoded format: `iv:ciphertext`.
+///
+/// Security note: never rely on the legacy constant salt. When no `salt` is
+/// supplied the adapter derives a fresh random per-install salt and exposes it
+/// through [salt] so callers can persist it alongside their ciphertext. Pass
+/// that persisted value back on the next launch to re-derive the same key.
 class AesGcmCryptoAdapter implements CryptoAdapter {
   /// Creates an AES-GCM adapter from a secret password or passphrase.
   ///
   /// Prefer [AesGcmCryptoAdapter.create] in UI isolates so key stretching runs
   /// off the main thread.
+  ///
+  /// When [salt] is omitted a cryptographically random salt is generated for
+  /// this instance. Read it back from [salt] and persist it: a later instance
+  /// cannot derive the same key without it.
   AesGcmCryptoAdapter({
     required String secretKey,
-    String salt = _defaultSalt,
+    String? salt,
     int iterations = _defaultIterations,
-  }) : _iterations = _validateIterations(iterations),
+  }) : this._withSalt(
+         secretKey: secretKey,
+         salt: salt ?? generateSalt(),
+         iterations: iterations,
+       );
+
+  AesGcmCryptoAdapter._withSalt({
+    required String secretKey,
+    required String salt,
+    required int iterations,
+  }) : salt = salt,
+       _iterations = _validateIterations(iterations),
        _key = enc.Key(
          Uint8List.fromList(
            _derivePbkdf2Bytes(
@@ -76,28 +96,48 @@ class AesGcmCryptoAdapter implements CryptoAdapter {
 
   /// Creates an AES-GCM adapter directly from a 32-byte (256-bit) key.
   AesGcmCryptoAdapter.fromRawKey(Uint8List keyBytes)
-    : _iterations = _defaultIterations,
+    : salt = '',
+      _iterations = _defaultIterations,
       _key = enc.Key(_validateRawKey(keyBytes));
 
   /// Creates an AES-GCM adapter asynchronously, running PBKDF2 on a worker
   /// isolate via `Isolate.run` on native targets to avoid blocking the UI thread.
+  ///
+  /// When [salt] is omitted a cryptographically random salt is generated; read
+  /// it back from [salt] and persist it for the next launch.
   static Future<AesGcmCryptoAdapter> create({
     required String secretKey,
-    String salt = _defaultSalt,
+    String? salt,
     int iterations = _defaultIterations,
   }) async {
     final validIterations = _validateIterations(iterations);
+    final resolvedSalt = salt ?? generateSalt();
     final bytes = await runOffThread(
       _derivePbkdf2Bytes,
-      _Pbkdf2Params(secretKey, utf8.encode(salt), validIterations),
+      _Pbkdf2Params(secretKey, utf8.encode(resolvedSalt), validIterations),
     );
-    return AesGcmCryptoAdapter.fromRawKey(Uint8List.fromList(bytes));
+    final adapter = AesGcmCryptoAdapter.fromRawKey(Uint8List.fromList(bytes))
+      ..salt = resolvedSalt;
+    return adapter;
   }
 
-  static const String _defaultSalt = 'logixa_db_sync_v2';
+  /// Generates a 16-byte random salt encoded as base64Url (22 characters).
+  static String generateSalt() =>
+      base64Url.encode(enc.IV.fromSecureRandom(16).bytes);
+
+  /// Legacy fixed salt kept only for [decryptWithLegacySalt] compatibility.
+  ///
+  /// Never use this for new encryption: it is identical on every install and
+  /// therefore provides no protection against precomputed rainbow tables.
+  static const String legacySalt = 'logixa_db_sync_v2';
   static const int _defaultIterations = 100000;
   static const int _keyLength = 32;
 
+  /// Salt used to derive this instance's key.
+  ///
+  /// Empty for adapters built with the raw-key constructor, which does not run
+  /// key stretching.
+  String salt;
   final int _iterations;
   final enc.Key _key;
 
@@ -140,6 +180,36 @@ class AesGcmCryptoAdapter implements CryptoAdapter {
     }
     final iv = enc.IV(base64Url.decode(parts[0]));
     return _encrypter.decrypt64(parts[1], iv: iv);
+  }
+
+  /// Decrypts payloads that were produced by an earlier version of this
+  /// adapter which used the fixed [legacySalt].
+  ///
+  /// Only intended for one-off migration reads; call [encrypt] with the
+  /// current instance afterwards to re-seal the data under the random salt.
+  Future<String> decryptWithLegacySalt(
+    String encryptedText, {
+    required String secretKey,
+    int iterations = _defaultIterations,
+  }) async {
+    final legacyKey = enc.Key(
+      Uint8List.fromList(
+        _derivePbkdf2Bytes(
+          _Pbkdf2Params(
+            secretKey,
+            utf8.encode(legacySalt),
+            _validateIterations(iterations),
+          ),
+        ),
+      ),
+    );
+    final parts = encryptedText.split(':');
+    if (parts.length != 2) {
+      throw const FormatException('Invalid AES-GCM payload format');
+    }
+    final iv = enc.IV(base64Url.decode(parts[0]));
+    return enc.Encrypter(enc.AES(legacyKey, mode: enc.AESMode.gcm))
+        .decrypt64(parts[1], iv: iv);
   }
 
   @override

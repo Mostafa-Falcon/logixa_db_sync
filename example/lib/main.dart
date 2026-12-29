@@ -1,7 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/material.dart';
 import 'package:logixa_db_sync/logixa_db_sync.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 /// Optional Supabase project URL passed via `--dart-define=SUPABASE_URL=...`.

@@ -17,6 +17,7 @@ import 'package:logixa_db_sync/src/models/sync_health.dart';
 import 'package:logixa_db_sync/src/models/sync_statistics.dart';
 import 'package:logixa_db_sync/src/models/sync_status.dart';
 import 'package:logixa_db_sync/src/models/sync_table_result.dart';
+import 'package:logixa_db_sync/src/models/sync_telemetry.dart';
 import 'package:logixa_db_sync/src/network/network_monitor.dart';
 import 'package:logixa_db_sync/src/remote/remote_database.dart';
 import 'package:logixa_db_sync/src/sync/command_queue.dart';
@@ -478,12 +479,23 @@ class SyncController extends ChangeNotifier {
   /// again on the next sync. Returns the number of local rows removed.
   Future<int> clearLocalData() async {
     if (_disposed) return 0;
+    // Stop an in-flight pass first and wait for it to unwind. Clearing the
+    // tables while `_engine.syncAll()` is still running let the engine write
+    // pulled rows back into the "cleared" database and re-persist cursors
+    // after the reset.
+    _engine.cancelSync();
+    final inFlight = _syncInFlight;
+    if (inFlight != null) {
+      await inFlight.catchError((Object _) {});
+    }
+    if (_disposed) return 0;
     var removed = 0;
     for (final table in _config.tables) {
       removed += await _localDb.clearTable(table);
     }
     await _engine.resetCursors();
     await _engine.queue.clear();
+    await _engine.deadLetters.clear();
     await _commandQueue.clear();
     await _storage.clear();
     _pendingConflicts.clear();
@@ -543,8 +555,14 @@ class SyncController extends ChangeNotifier {
     try {
       await _engine.syncAll();
       if (_disposed) return;
-      _lastSyncTime = DateTime.now();
-      await _storage.saveLastSyncTime(_lastSyncTime!);
+      // Only a clean pass counts as a successful sync. `syncAll()` returns
+      // normally even when individual tables failed (status == error), so
+      // recording the timestamp unconditionally marked a failed pass as
+      // "last synced just now" and hid the failure from the UI.
+      if (_engine.status == SyncStatus.success) {
+        _lastSyncTime = DateTime.now();
+        await _storage.saveLastSyncTime(_lastSyncTime!);
+      }
       await _storage.saveTableCursors(_engine.tableCursors);
     } on Object catch (error) {
       if (_disposed) return;
@@ -789,6 +807,7 @@ class SyncController extends ChangeNotifier {
   }
 
   void _emit(SyncEvent event, {bool notify = true}) {
+    SyncTelemetry.emit(SyncTelemetry.fromSyncEvent(event));
     if (!_events.isClosed) {
       _events.add(event);
     }

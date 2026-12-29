@@ -75,8 +75,8 @@ class SupabaseRemote
     final response = await _client
         .from(table)
         .select(select)
-        .or('updated_at.gt."$sinceIso",deleted_at.gt."$sinceIso"')
-        .order('updated_at', ascending: true)
+        .or(_changedAfterFilter(sinceIso))
+        .order(_changeOrderColumn, ascending: true)
         .order('id', ascending: true)
         .range(offset, offset + limit - 1);
     return List<Map<String, dynamic>>.from(response);
@@ -94,19 +94,36 @@ class SupabaseRemote
     final sinceIso = since.toUtc().toIso8601String();
     final select = _selectColumns(columns);
     final filter = afterId == null
-        ? 'updated_at.gt."$sinceIso",deleted_at.gt."$sinceIso"'
-        : 'updated_at.gt."$sinceIso",'
-              'and(updated_at.eq."$sinceIso",id.gt."$afterId"),'
-              'deleted_at.gt."$sinceIso"';
+        ? _changedAfterFilter(sinceIso)
+        : '$_changeOrderColumn.gt."$sinceIso",'
+              'and($_changeOrderColumn.eq."$sinceIso",id.gt."$afterId")';
     final response = await _client
         .from(table)
         .select(select)
         .or(filter)
-        .order('updated_at', ascending: true)
+        .order(_changeOrderColumn, ascending: true)
         .order('id', ascending: true)
         .limit(limit);
     return List<Map<String, dynamic>>.from(response);
   }
+
+  /// Column the pull cursor is ordered by.
+  ///
+  /// The engine advances its cursor from `max(updated_at, deleted_at)` (see
+  /// `SyncEngine._rowChangeTime`), so the remote query must page on the exact
+  /// same value. Paging on `updated_at` alone silently skips soft-deleted rows
+  /// whose `deleted_at` is newer than their last edit, because the cursor
+  /// already points past their `updated_at`.
+  static const String _changeOrderColumn = 'deleted_at';
+
+  /// Filter matching rows changed after [sinceIso].
+  ///
+  /// A row is a change when either its `updated_at` or its `deleted_at` is
+  /// newer than the cursor; `deleted_at` is null for live rows, and Postgres
+  /// treats a comparison against null as false, so live rows still match on
+  /// `updated_at`.
+  String _changedAfterFilter(String sinceIso) =>
+      'updated_at.gt."$sinceIso",$_changeOrderColumn.gt."$sinceIso"';
 
   @override
   Future<List<String>> upsertBatch(

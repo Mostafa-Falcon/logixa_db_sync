@@ -1,5 +1,54 @@
 # Changelog
 
+## 3.1.1
+
+- **Fixed the `SyncConfig.forTables` parameter name in the README.** The
+  configuration reference used `resolution` while the quick start used
+  `defaultConflictResolution`. Both spellings exist on the API, so the
+  reference now uses `defaultConflictResolution` consistently and the
+  merge rule between the two is documented.
+- **Documented the real defaults.** `maxRetries` (3) and `batchSize` (100)
+  are now stated next to the example values that override them.
+- **Added the standard Logixa badge header, ecosystem table, License and
+  Credits footer**, matching the other packages in the ecosystem.
+- **Removed the accidental `material_ui` dependency from the example.**
+  `example/pubspec.yaml` and `example/lib/main.dart` pulled in an unrelated
+  pub.dev package through a wrong auto-import; both now use
+  `package:flutter/material.dart`.
+- **Soft deletes are no longer skipped by the pull cursor.**
+  `getChangesSince` / `getChangesAfter` now order by `deleted_at`
+  (`deleted_at.asc, id.asc`) and the keyset filter compares against
+  `deleted_at`, matching the engine's cursor (`_rowChangeTime` takes
+  `deleted_at` first, `updated_at` as fallback). Previously a tombstone
+  whose `deleted_at` was newer than its `updated_at` looked older than the
+  cursor and vanished on the next page.
+- **Realtime deletes go through conflict resolution.** A delete event for a
+  row with pending local edits no longer hard-deletes it; it becomes an
+  `updateDelete` conflict and follows the table's strategy, so a realtime
+  event cannot silently discard unsynced work.
+- **Concurrent edits during an upload are preserved.** The mapping is only
+  marked clean when the row's `updated_at` still matches what was sent; an
+  edit made while the request was in flight keeps the dirty flag and is
+  pushed on the next pass. Applied to both the batch and single-row paths.
+- **A failed push now marks the pass as failed.** Per-row upload errors
+  recorded on `SyncTableResult` now set `hadErrors`, so `SyncStatus` is
+  `error` instead of `success` and `lastSyncTime` is not advanced.
+- **Added a durable dead-letter store.** `DeadLetter` / `DeadLetterKind` /
+  `DeadLetterStore` (exported from `package:logixa_db_sync/core.dart`)
+  persist operations and commands that exhausted their retries instead of
+  deleting them, bounded to 200 entries and surviving restarts.
+  `SyncController.clearLocalData()` clears it together with the queues.
+- **`clearLocalData()` waits for an in-flight sync.** It cancels the running
+  pass and awaits it before wiping tables, so the engine can no longer write
+  pulled rows back into the cleared database or re-persist cursors.
+- **PBKDF2 salt is random per install.** `AesGcmCryptoAdapter` generates a
+  16-byte salt when none is supplied and exposes it via `salt` /
+  `generateSalt()`; `decryptWithLegacySalt()` keeps payloads sealed with the
+  old fixed salt readable for migration.
+- **Tests: 77 passing** (13 new regression tests covering the items above).
+- `dart pub publish --dry-run` reports 0 warnings.
+
+
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).

@@ -53,11 +53,7 @@ class FakeRemoteDatabase
       return updated > sinceUs || deleted > sinceUs;
     }).toList();
     if (rows == null) return [];
-    rows.sort((a, b) {
-      final byTime = _toUs(a['updated_at']).compareTo(_toUs(b['updated_at']));
-      if (byTime != 0) return byTime;
-      return a['id'].toString().compareTo(b['id'].toString());
-    });
+    rows.sort(_byChangeOrder);
     return rows
         .skip(offset)
         .take(limit)
@@ -77,22 +73,31 @@ class FakeRemoteDatabase
     await _latency();
     final sinceUs = since.microsecondsSinceEpoch;
     final rows = tables[tableName]?.values.where((row) {
-      final updated = _toUs(row['updated_at']);
-      final deleted = _toUs(row['deleted_at']);
-      if (deleted > sinceUs) return true;
-      if (updated > sinceUs) return true;
-      if (afterId != null && updated == sinceUs) {
+      final change = _changeTimeUs(row);
+      if (change > sinceUs) return true;
+      // Keyset tie-break mirrors PostgREST: same timestamp, greater id.
+      if (afterId != null && change == sinceUs) {
         return row['id'].toString().compareTo(afterId) > 0;
       }
       return false;
     }).toList();
     if (rows == null) return [];
-    rows.sort((a, b) {
-      final byTime = _toUs(a['updated_at']).compareTo(_toUs(b['updated_at']));
-      if (byTime != 0) return byTime;
-      return a['id'].toString().compareTo(b['id'].toString());
-    });
+    rows.sort(_byChangeOrder);
     return rows.take(limit).map(Map<String, dynamic>.from).toList();
+  }
+
+  /// Effective change timestamp: `deleted_at` wins over `updated_at`, matching
+  /// the remote query order (`deleted_at asc, id asc`).
+  static int _changeTimeUs(Map<String, dynamic> row) {
+    final deleted = _toUs(row['deleted_at']);
+    if (deleted > 0) return deleted;
+    return _toUs(row['updated_at']);
+  }
+
+  static int _byChangeOrder(Map<String, dynamic> a, Map<String, dynamic> b) {
+    final byTime = _changeTimeUs(a).compareTo(_changeTimeUs(b));
+    if (byTime != 0) return byTime;
+    return a['id'].toString().compareTo(b['id'].toString());
   }
 
   @override
