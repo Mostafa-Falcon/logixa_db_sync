@@ -81,10 +81,13 @@ class FakeRemoteDatabase
     final sinceUs = since.microsecondsSinceEpoch;
     final rows = tables[tableName]?.values.where((row) {
       final change = _changeTimeUs(row);
+      // Rows strictly after the cursor timestamp are included. Rows sharing
+      // the cursor timestamp are included when no id tie-break is supplied
+      // (the cursor has not consumed any row at that instant yet, so the
+      // tie group is re-read) or when their id sorts after the tie-break.
       if (change > sinceUs) return true;
-      // Keyset tie-break mirrors PostgREST: same timestamp, greater id.
-      if (afterId != null && change == sinceUs) {
-        return row['id'].toString().compareTo(afterId) > 0;
+      if (change == sinceUs) {
+        return afterId == null || row['id'].toString().compareTo(afterId) > 0;
       }
       return false;
     }).toList();

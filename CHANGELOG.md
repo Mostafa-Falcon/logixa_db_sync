@@ -1,5 +1,69 @@
 # Changelog
 
+## 3.5.0
+
+- **Persisted composite pull cursor (`SyncCursor`, `(changeTime, recordId)`).**
+  The pull position is now the full keyset of the last consumed row — the
+  change time (`max(updated_at, deleted_at)`) plus the row id — persisted as
+  JSON in `_sync_meta` under the existing `logixa_db_sync.cursor.<table>` key.
+  A page break inside a group of rows that share one timestamp now resumes at
+  the exact next row instead of re-reading or skipping the group.
+  - `SyncCursor` is exported from `core.dart`; `SyncEngine.tableCursorPositions`
+    exposes the full keyset per table, while `tableCursors` keeps its
+    `Map<String, DateTime>` shape for existing callers.
+  - Legacy cursor values written by releases before 3.5.0 (epoch milliseconds
+    or ISO-8601, no id) are still parsed. Such a position has no tie-break, so
+    the next pull re-reads the rows at that timestamp (re-applying an
+    unchanged row is a no-op) and then stores the id again.
+  - `restoreCursors` never rolls back a newer keyset position, and
+    `resetCursors` clears both halves. Realtime echoes cannot move the cursor
+    backwards, and a remote that keeps returning the same page ends the pull
+    instead of spinning.
+- **Monotonic `local_revision` per row (in-flight edit guard).** Every local
+  write (`insert`, `update`, `putAll`, `softDelete`) bumps a per-row counter,
+  stored in `_sync_records.local_revision` (SQLite adds the column on open for
+  databases created by older releases) and on `SyncRecord.localRevision`.
+  - The engine captures the revision before an upload and compares it after
+    the request returns, so an edit that lands while the request is in flight
+    — even in the same millisecond as the uploaded snapshot — keeps the
+    mapping dirty and is uploaded on the next pass instead of being overwritten
+    by the next pull.
+  - Queued operations carry the internal `_local_revision` marker in their
+    payload (never sent to the remote database: every remote call strips
+    `_`-prefixed keys), and completion uses it to keep a newer local edit
+    dirty. Reconciliation on `initialize` also discards an operation that was
+    superseded by a newer revision.
+- Added `test/cursor_and_revision_test.dart` (19 tests): `SyncCursor` ordering
+  and equality, page break inside equal timestamps, restart from the persisted
+  JSON cursor, legacy cursor formats, `restoreCursors` no-rollback,
+  `resetCursors`, stalled-remote guard, realtime echo ordering, revision bumps
+  on both local adapters, SQLite migration of a pre-3.5.0 database, and
+  same-millisecond edits during single and batched uploads plus queued
+  operation completion/reconciliation.
+
+## 3.4.0
+
+- **Batch and retry configuration validation (P0).** `SyncConfig` now throws
+  an `ArgumentError` when `batchSize` is zero or negative, when `maxRetries`
+  is negative, when `syncTimeout` is not positive, or when any
+  `TableSyncConfig.batchSize` override is zero or negative. A chunk size of
+  zero used to stall the batched upload loop (`i += chunkSize` never
+  advances) and produce broken pull pagination. `TableSyncConfig` stays a
+  `const` constructor; the override is validated by `SyncConfig`.
+- **`SyncQueue` is persistence-first.** `enqueue`, `updateOperation`,
+  `removeOperation` and `clear` now write to storage before touching the
+  in-memory list, and only update memory after the write succeeded. A failed
+  disk write previously left memory ahead of disk, so the running session and
+  the next launch disagreed about what was queued. `_clearRetryWindow` also
+  persists the due copy before updating memory.
+- **`SyncOperation.copyWith(clearNotBefore: true)`.** `notBefore: null`
+  keeps the previous timestamp by design; the new flag clears the retry
+  window explicitly. The durable-queue restart test now uses it instead of a
+  no-op `copyWith()` that left `notBefore` set and failed CI.
+- Added `test/queue_persistence_test.dart`: batch validation (global, per
+  table, retries, timeout), `clearNotBefore`, queue persistence-first on
+  failed save/delete/clear, and chunked batch push with `batchSize: 2`.
+
 ## 3.3.0
 
 - **Crash-consistent local commit (P0).** Completing a queued operation used

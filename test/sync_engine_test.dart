@@ -284,7 +284,10 @@ void main() {
         // (wall-clock dependent). Clear it so the retry is eligible now — this
         // is what the scheduler would do once `nextRetryAt` arrives.
         final pending = restarted.queue.pendingOperations.single;
-        await restarted.queue.updateOperation(pending.id, pending.copyWith());
+        await restarted.queue.updateOperation(
+          pending.id,
+          pending.copyWith(clearNotBefore: true),
+        );
 
         remote.failInsert = false;
         await restarted.processQueue();
@@ -325,20 +328,11 @@ void main() {
       remote.failInsert = false;
       // Clear the retry window so the queued operation is due right now.
       // `copyWith(notBefore: null)` keeps the old timestamp (null means "keep"
-      // in copyWith), so build the due operation explicitly.
+      // in copyWith), so use the explicit `clearNotBefore` flag.
       final pending = engine.queue.pendingOperations.single;
       await engine.queue.updateOperation(
         pending.id,
-        SyncOperation(
-          id: pending.id,
-          tableName: pending.tableName,
-          type: pending.type,
-          data: pending.data,
-          localId: pending.localId,
-          remoteId: pending.remoteId,
-          createdAt: pending.createdAt,
-          idempotencyKey: pending.idempotencyKey,
-        ),
+        pending.copyWith(clearNotBefore: true),
       );
 
       await engine.processQueue();

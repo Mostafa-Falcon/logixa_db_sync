@@ -68,6 +68,10 @@ class SyncOperation {
       notBefore == null || !now.isBefore(notBefore!);
 
   /// Returns a copy with the given fields replaced.
+  ///
+  /// Pass [clearNotBefore] to drop the retry window: `notBefore: null` keeps
+  /// the previous timestamp (null means "keep"), so clearing it needs an
+  /// explicit flag rather than an ambiguous null.
   SyncOperation copyWith({
     String? id,
     String? tableName,
@@ -79,6 +83,7 @@ class SyncOperation {
     int? retryCount,
     String? lastError,
     DateTime? notBefore,
+    bool clearNotBefore = false,
     String? idempotencyKey,
   }) {
     return SyncOperation(
@@ -91,7 +96,7 @@ class SyncOperation {
       createdAt: createdAt ?? this.createdAt,
       retryCount: retryCount ?? this.retryCount,
       lastError: lastError ?? this.lastError,
-      notBefore: notBefore ?? this.notBefore,
+      notBefore: clearNotBefore ? null : notBefore ?? this.notBefore,
       idempotencyKey: idempotencyKey ?? this.idempotencyKey,
     );
   }

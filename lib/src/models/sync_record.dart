@@ -11,6 +11,7 @@ class SyncRecord {
     this.isDeleted = false,
     this.isDirty = false,
     this.lastError,
+    this.localRevision = 0,
   });
 
   /// Name of the table owning the record.
@@ -40,6 +41,20 @@ class SyncRecord {
   /// Creation timestamp of the mapping.
   final DateTime createdAt;
 
+  /// Monotonic counter of local row edits.
+  ///
+  /// Every local write (`insert`, `update`, `putAll`, `softDelete`) bumps this
+  /// counter by one, independently of the wall clock. The engine reads it
+  /// before an upload and compares it afterwards: a row whose revision moved
+  /// while the request was in flight was edited again, even when the edit
+  /// landed in the same millisecond as the uploaded snapshot and `updated_at`
+  /// is identical. Timestamps alone cannot tell those two writes apart, so a
+  /// row edited twice within one millisecond used to be marked clean and the
+  /// newer edit was lost on the next pull.
+  ///
+  /// `0` means "not tracked" (a mapping written before the column existed).
+  final int localRevision;
+
   /// Whether this record still needs to be uploaded.
   bool get needsSync => isDirty || isDeleted || remoteId == null;
 
@@ -54,6 +69,7 @@ class SyncRecord {
     bool? isDirty,
     String? lastError,
     DateTime? createdAt,
+    int? localRevision,
   }) {
     return SyncRecord(
       tableName: tableName ?? this.tableName,
@@ -65,11 +81,13 @@ class SyncRecord {
       isDirty: isDirty ?? this.isDirty,
       lastError: lastError ?? this.lastError,
       createdAt: createdAt ?? this.createdAt,
+      localRevision: localRevision ?? this.localRevision,
     );
   }
 
   @override
   String toString() =>
       'SyncRecord(table: $tableName, localId: $localId, '
-      'remoteId: $remoteId, isDirty: $isDirty, isDeleted: $isDeleted)';
+      'remoteId: $remoteId, isDirty: $isDirty, isDeleted: $isDeleted, '
+      'localRevision: $localRevision)';
 }

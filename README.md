@@ -42,7 +42,7 @@ Changes.
 
 ```yaml
 dependencies:
-  logixa_db_sync: ^3.3.0
+  logixa_db_sync: ^3.5.0
   supabase_flutter: ^2.0.0
 ```
 
@@ -209,7 +209,10 @@ SyncConfig.forTables(
 
 - `columns`: pass explicit column names to avoid `select *`.
 - `maxRetries`: default `3`; the value above raises it for flaky networks.
-- `batchSize`: default `100` rows per push batch.
+- `batchSize`: default `100` rows per push batch and per pull page. Must be
+  greater than zero: `SyncConfig` throws an `ArgumentError` for `0`, negative
+  values, or a non-positive `TableSyncConfig.batchSize` override. A chunk size
+  of zero would stall the batched upload loop.
 - `backgroundSyncEnabled`: allows `controller.runBackgroundSync()` from the
   host app's own background worker; OS scheduling remains the app's choice.
 - `autoSyncInterval`: periodic timer stays active across successful passes and
@@ -223,6 +226,14 @@ with 20% jitter, capped at `retryMaxDelay`. Operations are never lost on
 process restart; `controller.processQueue()` drains due entries and a timer
 schedules the next retry automatically. Use `controller.clearQueue()` to drop
 all queued operations.
+
+`SyncQueue` mutations are persistence-first: `enqueue`, `updateOperation`,
+`removeOperation` and `clear` write to storage first and update the in-memory
+view only after the write succeeded. A failed disk write therefore leaves the
+current session with the same queue the next launch will load, instead of a
+memory view that disagrees with what is stored. To drop a retry window use
+`operation.copyWith(clearNotBefore: true)` — `copyWith(notBefore: null)` keeps
+the previous timestamp by design.
 
 ### Idempotency is enforced by the server, not by the queue
 

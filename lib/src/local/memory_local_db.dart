@@ -406,8 +406,16 @@ class MemoryLocalDatabase
             isDirty: true,
             isDeleted: isDeleted,
             createdAt: now,
+            localRevision: 1,
           )
-        : existing.copyWith(isDirty: true, isDeleted: isDeleted);
+        : existing.copyWith(
+            isDirty: true,
+            isDeleted: isDeleted,
+            // Mirror SQLiteLocalDatabase: every local write bumps the
+            // monotonic revision, so the in-flight edit guard sees edits that
+            // share the uploaded row's millisecond.
+            localRevision: existing.localRevision + 1,
+          );
   }
 
   List<Map<String, dynamic>> _rows(String table) {

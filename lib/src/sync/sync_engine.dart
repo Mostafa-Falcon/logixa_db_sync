@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:logixa_db_sync/src/config/sync_config.dart';
@@ -7,6 +8,7 @@ import 'package:logixa_db_sync/src/local/local_database.dart';
 import 'package:logixa_db_sync/src/models/conflict.dart';
 import 'package:logixa_db_sync/src/models/remote_change.dart';
 import 'package:logixa_db_sync/src/models/sync_command.dart';
+import 'package:logixa_db_sync/src/models/sync_cursor.dart';
 import 'package:logixa_db_sync/src/models/sync_error.dart';
 import 'package:logixa_db_sync/src/models/sync_event.dart';
 import 'package:logixa_db_sync/src/models/sync_operation.dart';
@@ -79,9 +81,13 @@ class SyncEngine {
   static const int _maxPagesPerPull = 10000;
   static const String _cursorPrefix = 'logixa_db_sync.cursor.';
 
+  /// Internal payload marker carrying the row's local revision through an
+  /// upload and a queued operation. Stripped before any remote call.
+  static const String _localRevisionKey = '_local_revision';
+
   final StreamController<SyncEvent> _eventController =
       StreamController<SyncEvent>.broadcast();
-  final Map<String, DateTime> _cursors = {};
+  final Map<String, SyncCursor> _cursors = {};
   final Set<String> _deferredConflictKeys = {};
   final Map<String, CommandHandler> _commandHandlers = {};
   final Random _jitter = Random.secure();
@@ -107,7 +113,20 @@ class SyncEngine {
   DateTime? get lastSyncTime => _lastSyncTime;
 
   /// Last successfully applied remote cursor per table.
-  Map<String, DateTime> get tableCursors => Map.unmodifiable(_cursors);
+  ///
+  /// The value is the change time (`max(updated_at, deleted_at)`) of the last
+  /// row consumed by a pull. The full keyset position, including the row id
+  /// tie-break, is available through [tableCursorPositions].
+  Map<String, DateTime> get tableCursors {
+    return Map.unmodifiable({
+      for (final entry in _cursors.entries) entry.key: entry.value.changeTime,
+    });
+  }
+
+  /// Full persisted pull position per table: change time plus the id of the
+  /// last consumed row, the same keyset the remote pages by.
+  Map<String, SyncCursor> get tableCursorPositions =>
+      Map.unmodifiable(_cursors);
 
   /// Whether a synchronization pass is currently running.
   bool get isSyncing => _activeSyncCount > 0;
@@ -257,10 +276,16 @@ class SyncEngine {
       return;
     }
     await _applyRemoteRow(table, row);
-    final remoteUpdatedAt = _rowChangeTime(row);
+    // Advance the cursor on the same keyset the pull pages by: change time
+    // first, then the row id. A realtime echo of a row that is older than the
+    // cursor must not pull the cursor backwards.
+    final candidate = SyncCursor(
+      changeTime: _rowChangeTime(row),
+      recordId: change.recordId,
+    );
     final current = _cursors[table];
-    if (current == null || remoteUpdatedAt.isAfter(current)) {
-      _cursors[table] = remoteUpdatedAt;
+    if (current == null || candidate.isAfter(current)) {
+      _cursors[table] = candidate;
       await _persistCursor(table);
     }
   });
@@ -799,13 +824,24 @@ class SyncEngine {
   }
 
   Future<void> _pullTable(String table, SyncTableResult result) async {
-    final since = _cursors[table] ?? DateTime.fromMillisecondsSinceEpoch(0);
+    final stored = _cursors[table];
+    // A cursor without an id tie-break (a legacy timestamp-only position or
+    // one restored from external storage) resumes at the stored timestamp
+    // rather than strictly after it, so rows sharing that timestamp are
+    // re-read instead of skipped. The next position carries the id again.
+    final since = stored?.changeTime ?? DateTime.fromMillisecondsSinceEpoch(0);
+    final initialAfterId = stored != null && stored.hasRecordId
+        ? stored.recordId
+        : null;
     final tableConfig = config.configFor(table);
     final pageSize = config.batchSizeFor(table);
     final remote = remoteDb;
-    var maxSeen = since;
-    var pageSince = since;
-    String? afterId;
+
+    // Position of the last row consumed by this pull. It starts at the
+    // persisted keyset position so a resumed pull continues exactly after the
+    // last consumed row instead of re-reading rows that share its timestamp.
+    var consumedTime = since;
+    var consumedId = initialAfterId;
     var offset = 0;
 
     for (var page = 0; page < _maxPagesPerPull; page++) {
@@ -815,9 +851,9 @@ class SyncEngine {
         batch = await _withTimeout(
           remote.getChangesAfter(
             table,
-            pageSince,
+            consumedTime,
             limit: pageSize,
-            afterId: afterId,
+            afterId: consumedId,
             columns: tableConfig.columns,
           ),
           table,
@@ -834,40 +870,59 @@ class SyncEngine {
           table,
         );
       }
-      DateTime? lastBatchTime;
-      String? lastBatchId;
+
+      SyncCursor? lastConsumed;
       for (final row in batch) {
         if (_disposed || _cancelRequested) break;
         await _applyRemoteRow(table, row, result: result);
-        // Advance the cursor on the same key the remote query pages by
-        // (the later of `updated_at` and `deleted_at`), so a soft delete that
-        // lands after the last edit is never skipped on the next page.
-        final updatedAt = _rowChangeTime(row);
-        lastBatchTime = updatedAt;
-        if (updatedAt.isAfter(maxSeen)) {
-          maxSeen = updatedAt;
-        }
+        // Advance the cursor on the same key the remote query pages by: the
+        // later of `updated_at` and `deleted_at`, then the row id. Using the
+        // row order returned by the query (not a timestamp max) is what makes
+        // a page break inside a group of equal timestamps resume at the exact
+        // next row.
+        final rowTime = _rowChangeTime(row);
         final rowId = row['id']?.toString();
-        if (rowId != null && rowId.isNotEmpty) {
-          lastBatchId = rowId;
-        }
+        if (rowId == null || rowId.isEmpty) continue;
+        lastConsumed = SyncCursor(changeTime: rowTime, recordId: rowId);
       }
+
+      if (lastConsumed != null) {
+        final next = SyncCursor(
+          changeTime: lastConsumed.changeTime,
+          recordId: lastConsumed.recordId,
+        );
+        // Guard against a remote that ignores the keyset and returns the same
+        // page again: stop instead of spinning on identical rows.
+        final stalled =
+            next.changeTime == consumedTime && next.recordId == consumedId;
+        consumedTime = next.changeTime;
+        consumedId = next.recordId;
+        if (stalled) break;
+      }
+
       if (batch.length < pageSize || _cancelRequested || _disposed) break;
-      if (remote is KeysetRemoteDatabase &&
-          lastBatchTime != null &&
-          lastBatchId != null) {
-        if (lastBatchTime == pageSince && lastBatchId == afterId) {
-          break;
-        }
-        pageSince = lastBatchTime;
-        afterId = lastBatchId;
+      if (remote is KeysetRemoteDatabase) {
+        if (lastConsumed == null) break;
       } else {
         offset += batch.length;
       }
     }
 
-    if (!_cancelRequested && !_disposed && maxSeen.isAfter(since)) {
-      _cursors[table] = maxSeen;
+    if (!_cancelRequested && !_disposed) {
+      final next = SyncCursor(changeTime: consumedTime, recordId: consumedId);
+      final previous = _cursors[table];
+      if (previous == null || next.isAfter(previous)) {
+        _cursors[table] = next;
+      } else if (previous.recordId == null && next.recordId != null) {
+        // The pull started from a timestamp-only position (a legacy cursor
+        // that resumes at the boundary timestamp) and consumed rows at that
+        // same instant. Keep the row id tie-break so the next pull does not
+        // re-read the tie group, while the timestamp itself never moves back.
+        _cursors[table] = SyncCursor(
+          changeTime: previous.changeTime,
+          recordId: next.recordId,
+        );
+      }
     }
   }
 
@@ -1023,13 +1078,22 @@ class SyncEngine {
   });
 
   /// Restores persisted per-table cursors from an external storage adapter.
+  ///
+  /// A restored timestamp-only cursor is accepted as a position with no id
+  /// tie-break; it only replaces a stored cursor that is strictly earlier, so
+  /// a newer persisted keyset position is never rolled back.
   Future<void> restoreCursors(Map<String, DateTime> cursors) =>
       _serialized(() async {
         for (final entry in cursors.entries) {
           if (!config.tables.contains(entry.key)) continue;
+          final candidate = SyncCursor(changeTime: entry.value);
           final existing = _cursors[entry.key];
-          if (existing == null || entry.value.isAfter(existing)) {
-            _cursors[entry.key] = entry.value;
+          // A timestamp-only candidate is strictly earlier than a stored
+          // keyset position at the same instant (that position has already
+          // consumed rows the candidate has not), so a newer persisted
+          // position is never rolled back to a bare timestamp.
+          if (existing == null || candidate.isAfter(existing)) {
+            _cursors[entry.key] = candidate;
             await _persistCursor(entry.key);
           }
         }
@@ -1149,9 +1213,15 @@ class SyncEngine {
     final eligible = <Map<String, dynamic>>[];
     for (final row in pending) {
       final localId = row['id'].toString();
-      if (!_deferredConflictKeys.contains(_conflictKey(table, localId))) {
-        eligible.add(row);
+      if (_deferredConflictKeys.contains(_conflictKey(table, localId))) {
+        continue;
       }
+      // Stamp each row with the mapping's current revision. It travels with
+      // the payload (`_local_revision`) into the upload and into any queued
+      // operation, so both can tell afterwards whether the row was written
+      // again while the request was in flight.
+      final mapping = await localDb.getSyncRecord(table, localId);
+      eligible.add({...row, _localRevisionKey: mapping?.localRevision ?? 0});
     }
 
     final remote = remoteDb;
@@ -1171,6 +1241,13 @@ class SyncEngine {
       for (var i = 0; i < upserts.length; i += chunkSize) {
         if (_disposed || _cancelRequested || !remoteDb.isConnected) break;
         final chunk = upserts.sublist(i, min(i + chunkSize, upserts.length));
+        // Capture each row's local revision before the request goes out. It
+        // is compared with the revision on disk afterwards, so an edit that
+        // lands while the batch is in flight (even in the same millisecond)
+        // keeps the mapping dirty and is uploaded on the next pass.
+        final revisionsBefore = <String, int>{
+          for (final row in chunk) row['id'].toString(): _rowRevision(row) ?? 0,
+        };
         try {
           final payloads = chunk
               .map((row) => _prepareUploadPayload(table, row))
@@ -1193,6 +1270,7 @@ class SyncEngine {
               localId: localId,
               remoteId: remoteId,
               uploadedUpdatedAt: _parseDateTime(payloads[j]['updated_at']),
+              uploadedRevision: revisionsBefore[localId] ?? 0,
             );
             result.uploaded++;
           }
@@ -1246,6 +1324,19 @@ class SyncEngine {
     }
   }
 
+  /// Reads the revision stamped on a pending row by [_pushTable], if any.
+  int? _rowRevision(Map<String, dynamic> row) {
+    final value = row[_localRevisionKey];
+    return value is int ? value : null;
+  }
+
+  /// Builds the row that is sent to the remote database for [row].
+  ///
+  /// Engine-internal markers (`_`-prefixed, such as `_is_deleted`) are always
+  /// removed so they never reach the remote table, and `beforeUpload`
+  /// transforms only see the clean payload. The local revision is deliberately
+  /// *not* part of the upload: it is kept only on queued operations (see
+  /// [_enqueueFailedUpload]), which use it to detect a newer local edit.
   Map<String, dynamic> _prepareUploadPayload(
     String table,
     Map<String, dynamic> row,
@@ -1277,6 +1368,10 @@ class SyncEngine {
     final payload = _prepareUploadPayload(table, row);
     final mapping = await localDb.getSyncRecord(table, localId);
     final isDeleted = row['_is_deleted'] == true || row['deleted_at'] != null;
+    // Captured before the remote call: compared with the revision on disk
+    // afterwards to detect an edit that landed while the request was in
+    // flight (see _markUploadedRowClean).
+    final revisionBefore = _rowRevision(row) ?? mapping?.localRevision ?? 0;
 
     if (isDeleted) {
       final remoteId = mapping?.remoteId;
@@ -1328,6 +1423,7 @@ class SyncEngine {
         localId: localId,
         remoteId: remoteId,
         uploadedUpdatedAt: _parseDateTime(payload['updated_at']),
+        uploadedRevision: revisionBefore,
       );
     } on Object {
       // The remote write already succeeded. If recording it locally fails,
@@ -1353,6 +1449,10 @@ class SyncEngine {
 
   /// Queues an upload that was delivered remotely but could not be recorded
   /// locally, so the durable queue completes the local commit on the next pass.
+  ///
+  /// The queued payload carries the engine's internal `_local_revision`
+  /// marker (stripped again by [_operationPayload] before any remote call) so
+  /// completion can tell whether the row was edited again afterwards.
   Future<void> _enqueueDeliveredUpload(
     String table,
     Map<String, dynamic> row, {
@@ -1376,7 +1476,7 @@ class SyncEngine {
         id: id,
         tableName: table,
         type: type,
-        data: isDeleted ? null : payload,
+        data: isDeleted ? null : _queuedPayload(payload, row),
         localId: localId,
         remoteId: mapping?.remoteId ?? remoteId,
         createdAt: existing?.createdAt ?? DateTime.now(),
@@ -1384,6 +1484,18 @@ class SyncEngine {
         idempotencyKey: mapping?.remoteId ?? remoteId,
       ),
     );
+  }
+
+  /// Returns the clean upload [payload] plus the internal `_local_revision`
+  /// marker for storage on a queued operation. The marker is never sent to
+  /// the remote database: [_operationPayload] removes it before every call.
+  Map<String, dynamic> _queuedPayload(
+    Map<String, dynamic> payload,
+    Map<String, dynamic> row,
+  ) {
+    final revision = _rowRevision(row);
+    if (revision == null) return payload;
+    return {...payload, _localRevisionKey: revision};
   }
 
   /// Records a successful upload for [localId] without losing concurrent edits.
@@ -1395,6 +1507,12 @@ class SyncEngine {
   /// re-read the row and keep the mapping dirty when its `updated_at` is newer
   /// than the timestamp that was actually uploaded.
   ///
+  /// `updated_at` alone cannot detect an edit that landed in the same
+  /// millisecond as the uploaded snapshot, so the guard also compares the
+  /// monotonic [SyncRecord.localRevision]: [uploadedRevision] is the value
+  /// captured before the request was sent, and a different value on disk means
+  /// the row was written again while the request was in flight.
+  ///
   /// Without this check an edit made while the request was in flight was
   /// marked clean and the next pull overwrote it with the server row.
   ///
@@ -1405,6 +1523,7 @@ class SyncEngine {
     required String localId,
     required String remoteId,
     required DateTime? uploadedUpdatedAt,
+    int uploadedRevision = 0,
   }) async {
     final now = DateTime.now();
     final mapping = await localDb.getSyncRecord(table, localId);
@@ -1414,11 +1533,14 @@ class SyncEngine {
     final localDeleted =
         row != null && row['deleted_at'] != null ||
         (mapping?.isDeleted ?? false);
-    // A local edit bumps the row's `updated_at`; a soft delete sets both
-    // `updated_at` and `deleted_at`. Anything newer than what we sent means
-    // the row changed while the request was in flight.
+    // A local edit bumps the row's `updated_at` and the mapping's revision;
+    // a soft delete sets both `updated_at` and `deleted_at`. Anything newer
+    // than what we sent means the row changed while the request was in flight.
+    final revisionMoved =
+        mapping != null && mapping.localRevision != uploadedRevision;
     final editedWhileInFlight =
         localDeleted ||
+        revisionMoved ||
         (rowUpdatedAt != null && rowUpdatedAt.isAfter(uploadedAt));
     if (editedWhileInFlight) {
       // Keep the dirty flag: the local row is newer than what we uploaded.
@@ -1474,7 +1596,9 @@ class SyncEngine {
       id: id,
       tableName: table,
       type: type,
-      data: isDeleted ? null : _prepareUploadPayload(table, row),
+      data: isDeleted
+          ? null
+          : _queuedPayload(_prepareUploadPayload(table, row), row),
       localId: localId,
       remoteId: mapping?.remoteId,
       createdAt: existing?.createdAt ?? DateTime.now(),
@@ -1498,14 +1622,24 @@ class SyncEngine {
     );
   }
 
+  /// Returns the operation payload without engine-internal `_`-prefixed
+  /// markers (`_local_revision`), which must never reach the remote database.
+  Map<String, dynamic> _operationPayload(SyncOperation operation) {
+    final data = operation.data;
+    if (data == null) return const <String, dynamic>{};
+    return Map<String, dynamic>.from(data)
+      ..removeWhere((key, _) => key.startsWith('_'));
+  }
+
   Future<String?> _executeOperation(SyncOperation operation) async {
+    final payload = _operationPayload(operation);
     switch (operation.type) {
       case SyncOperationType.insert:
         try {
           return await _withTimeout(
             remoteDb.insert(
               operation.tableName,
-              operation.data ?? const <String, dynamic>{},
+              payload,
               idempotencyKey: operation.idempotencyKey,
             ),
             operation.tableName,
@@ -1537,7 +1671,7 @@ class SyncEngine {
           remoteDb.update(
             operation.tableName,
             operation.remoteId!,
-            operation.data ?? const <String, dynamic>{},
+            payload,
             idempotencyKey: operation.idempotencyKey,
           ),
           operation.tableName,
@@ -1564,7 +1698,10 @@ class SyncEngine {
   ///
   /// The mapping is only cleared when the local row was not edited again while
   /// the operation was queued; a newer local edit keeps the dirty flag so the
-  /// next pass uploads it.
+  /// next pass uploads it. The check is based on the monotonic
+  /// [SyncRecord.localRevision] carried by the payload (`_local_revision`),
+  /// with the operation's `updated_at` as the fallback for operations queued
+  /// before the revision existed.
   Future<void> _completeOperationAtomically(
     SyncOperation operation, {
     String? resolvedRemoteId,
@@ -1581,8 +1718,11 @@ class SyncEngine {
       await queue.removeOperation(operation.id);
       return;
     }
-    final opUpdatedAt = _parseDateTime(operation.data?['updated_at']);
-    if (opUpdatedAt != null && mapping.localUpdatedAt.isAfter(opUpdatedAt)) {
+    final opRevision = operation.data?[_localRevisionKey];
+    final editedSinceQueued = opRevision is int
+        ? mapping.localRevision != opRevision
+        : _editedSinceQueuedByTimestamp(operation, mapping);
+    if (editedSinceQueued) {
       // The user edited the row again while the operation was queued: keep
       // the dirty flag and let the next pass upload the newer edit.
       await queue.removeOperation(operation.id);
@@ -1604,6 +1744,26 @@ class SyncEngine {
     );
   }
 
+  /// Fallback for queued operations written before `_local_revision` existed:
+  /// compare the mapping's last applied remote timestamp with the operation's
+  /// own `updated_at`. A mapping that already moved past the queued payload
+  /// belongs to a newer edit.
+  bool _editedSinceQueuedByTimestamp(
+    SyncOperation operation,
+    SyncRecord mapping,
+  ) {
+    final opUpdatedAt = _parseDateTime(operation.data?['updated_at']);
+    return opUpdatedAt != null && mapping.localUpdatedAt.isAfter(opUpdatedAt);
+  }
+
+  /// Whether [operation] was built from the row's current revision, i.e. the
+  /// row was not written again after the operation was queued.
+  bool _operationMatchesMapping(SyncOperation operation, SyncRecord mapping) {
+    final opRevision = operation.data?[_localRevisionKey];
+    if (opRevision is int) return mapping.localRevision == opRevision;
+    return !_editedSinceQueuedByTimestamp(operation, mapping);
+  }
+
   /// Resolves queue entries left behind by a crash or a failed commit.
   ///
   /// A process can die after the remote call succeeded but before the queue
@@ -1614,6 +1774,9 @@ class SyncEngine {
   ///   already been applied locally, so the entry is discarded;
   /// * the mapping is already clean — the operation was completed, only the
   ///   queue row survived, so the entry is discarded;
+  /// * the mapping is dirty but carries a different local revision than the
+  ///   queued payload — the user edited the row again after the operation was
+  ///   queued, so the entry was superseded and is discarded;
   /// * otherwise the entry is a genuine pending operation and is left alone.
   Future<void> _reconcileOrphanedOperations() async {
     for (final operation in queue.pendingOperations) {
@@ -1633,7 +1796,8 @@ class SyncEngine {
       } else if (mapping != null) {
         // The mapping is still dirty when the row was edited again after the
         // operation was queued, so only a clean mapping marks it delivered.
-        orphan = !mapping.isDirty;
+        orphan =
+            !mapping.isDirty || !_operationMatchesMapping(operation, mapping);
       } else {
         orphan = row == null;
       }
@@ -1674,20 +1838,46 @@ class SyncEngine {
   Future<void> _persistCursor(String table) async {
     final cursor = _cursors[table];
     if (cursor != null) {
+      // JSON keeps both halves of the keyset position. Older releases stored
+      // a bare ISO-8601 timestamp; [_parseCursor] still reads that format.
       await localDb.setMeta(
         '$_cursorPrefix$table',
-        cursor.toUtc().toIso8601String(),
+        jsonEncode(<String, Object?>{
+          't': cursor.changeTime.toUtc().toIso8601String(),
+          'id': cursor.recordId,
+        }),
       );
     }
   }
 
-  DateTime? _parseCursor(String? raw) {
-    if (raw == null) return null;
-    final asInt = int.tryParse(raw);
-    if (asInt != null) {
-      return DateTime.fromMillisecondsSinceEpoch(asInt);
+  /// Parses a persisted cursor in either the current JSON form
+  /// (`{"t": "...", "id": "..."}`) or the legacy bare timestamp form (epoch
+  /// milliseconds or ISO-8601) written by releases before 3.5.0.
+  SyncCursor? _parseCursor(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    final trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map) {
+          final time = _parseDateTime(decoded['t']);
+          if (time == null) return null;
+          final id = decoded['id'];
+          return SyncCursor(
+            changeTime: time,
+            recordId: id is String && id.isNotEmpty ? id : null,
+          );
+        }
+      } on FormatException {
+        return null;
+      }
     }
-    return DateTime.tryParse(raw);
+    final asInt = int.tryParse(trimmed);
+    if (asInt != null) {
+      return SyncCursor(changeTime: DateTime.fromMillisecondsSinceEpoch(asInt));
+    }
+    final parsed = DateTime.tryParse(trimmed);
+    return parsed == null ? null : SyncCursor(changeTime: parsed);
   }
 
   // Status changes are accompanied by broadcast events via _emit.

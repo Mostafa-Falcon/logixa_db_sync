@@ -16,6 +16,7 @@ export 'src/local/sql_identifier.dart';
 export 'src/models/conflict.dart';
 export 'src/models/remote_change.dart';
 export 'src/models/sync_command.dart';
+export 'src/models/sync_cursor.dart';
 export 'src/models/sync_error.dart';
 export 'src/models/sync_event.dart';
 export 'src/models/sync_health.dart';

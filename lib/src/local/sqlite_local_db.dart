@@ -116,9 +116,19 @@ class SQLiteLocalDatabase
         is_dirty INTEGER NOT NULL DEFAULT 0,
         last_error TEXT,
         created_at INTEGER NOT NULL,
+        local_revision INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (table_name, local_id)
       )
     ''');
+    // Databases created by releases before 3.5.0 lack the revision column.
+    // `CREATE TABLE IF NOT EXISTS` never alters an existing table, so add it
+    // here; every read path defaults a missing value to 0 ("not tracked").
+    await _ensureColumn(
+      db,
+      _syncRecordsTable,
+      'local_revision',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
     await db.execute('''
       CREATE INDEX IF NOT EXISTS idx_sync_records_remote
       ON $_syncRecordsTable(table_name, remote_id)
@@ -176,6 +186,25 @@ class SQLiteLocalDatabase
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_${table}_deleted_at ON $table(deleted_at)',
     );
+  }
+
+  /// Adds [column] to [table] when it is missing, so an existing database
+  /// created by an older release keeps working without a manual migration.
+  ///
+  /// SQLite cannot add a PRIMARY KEY / UNIQUE column via ALTER TABLE, so this
+  /// is only used for plain columns with a default value.
+  Future<void> _ensureColumn(
+    sqflite.Database db,
+    String table,
+    String column,
+    String definition,
+  ) async {
+    final info = await db.rawQuery('PRAGMA table_info($table)');
+    final exists = info.any(
+      (row) => row['name']?.toString().toLowerCase() == column.toLowerCase(),
+    );
+    if (exists) return;
+    await db.execute('ALTER TABLE $table ADD COLUMN $column $definition');
   }
 
   /// Adds any column declared in [definitions] that is missing from an
@@ -354,12 +383,14 @@ class SQLiteLocalDatabase
             '''
           INSERT INTO $_syncRecordsTable (
             table_name, local_id, remote_id, local_updated_at,
-            remote_updated_at, is_deleted, is_dirty, last_error, created_at
-          ) VALUES (?, ?, NULL, ?, NULL, 0, 1, NULL, ?)
+            remote_updated_at, is_deleted, is_dirty, last_error, created_at,
+            local_revision
+          ) VALUES (?, ?, NULL, ?, NULL, 0, 1, NULL, ?, 1)
           ON CONFLICT(table_name, local_id) DO UPDATE SET
             is_deleted = 0,
             is_dirty = 1,
-            last_error = NULL
+            last_error = NULL,
+            local_revision = local_revision + 1
           ''',
             [table, id, updatedAtMs, now],
           );
@@ -668,17 +699,23 @@ class SQLiteLocalDatabase
     // INSERT/UPDATE. On conflict we only flip the dirty/deleted flags and
     // intentionally keep `local_updated_at` (the last applied remote base
     // timestamp) so genuine remote conflicts are not hidden.
+    //
+    // `local_revision` is a monotonic counter that only moves on local
+    // writes. It is the in-flight edit guard: the engine captures it before
+    // an upload and compares it afterwards, so an edit that lands in the same
+    // millisecond as the uploaded snapshot is still detected.
     final now = DateTime.now().millisecondsSinceEpoch;
     await tx.rawInsert(
       '''
       INSERT INTO $_syncRecordsTable (
         table_name, local_id, remote_id, local_updated_at, remote_updated_at,
-        is_deleted, is_dirty, last_error, created_at
-      ) VALUES (?, ?, NULL, ?, NULL, ?, 1, NULL, ?)
+        is_deleted, is_dirty, last_error, created_at, local_revision
+      ) VALUES (?, ?, NULL, ?, NULL, ?, 1, NULL, ?, 1)
       ON CONFLICT(table_name, local_id) DO UPDATE SET
         is_deleted = excluded.is_deleted,
         is_dirty = 1,
-        last_error = NULL
+        last_error = NULL,
+        local_revision = local_revision + 1
       ''',
       [table, id, updatedAtMs, if (isDeleted) 1 else 0, now],
     );
@@ -694,6 +731,7 @@ class SQLiteLocalDatabase
     'is_dirty': record.isDirty ? 1 : 0,
     'last_error': record.lastError,
     'created_at': record.createdAt.millisecondsSinceEpoch,
+    'local_revision': record.localRevision,
   };
 
   SyncRecord _mapToSyncRecord(Map<String, dynamic> row) => SyncRecord(
@@ -710,6 +748,7 @@ class SQLiteLocalDatabase
     isDirty: (row['is_dirty'] as int) == 1,
     lastError: row['last_error'] as String?,
     createdAt: DateTime.fromMillisecondsSinceEpoch(row['created_at'] as int),
+    localRevision: (row['local_revision'] as int?) ?? 0,
   );
 
   SyncOperation _mapToOperation(Map<String, dynamic> row) => SyncOperation(

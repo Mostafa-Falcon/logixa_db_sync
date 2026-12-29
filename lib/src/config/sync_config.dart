@@ -16,9 +16,24 @@ enum SyncDirection {
 /// Callback used by [SyncConfig.logger] for structured diagnostics.
 typedef SyncLogCallback = void Function(SyncEvent event);
 
+/// Rejects a zero or negative batch size before it can reach a pagination or
+/// batched-upload loop. A chunk size of zero would make the push loop spin
+/// forever because its index never advances.
+int _validateBatchSize(int value, String name) {
+  if (value <= 0) {
+    throw ArgumentError.value(value, name, 'Must be greater than zero.');
+  }
+  return value;
+}
+
 /// Per-table synchronization overrides.
 class TableSyncConfig {
   /// Creates per-table settings; omitted fields inherit from [SyncConfig].
+  ///
+  /// A [batchSize] override must be greater than zero: it is the page size for
+  /// pull pagination and the chunk size for batched uploads, and a value of
+  /// zero would stall the push loop. Negative or zero values are rejected with
+  /// an [ArgumentError] by [SyncConfig] instead of being silently clamped.
   const TableSyncConfig({
     this.conflictResolution,
     this.direction = SyncDirection.bidirectional,
@@ -62,7 +77,11 @@ class TableSyncConfig {
 /// Configuration for the entire synchronization engine.
 class SyncConfig {
   /// Creates a sync configuration with explicit control over every feature.
-  const SyncConfig({
+  ///
+  /// Throws an [ArgumentError] when [batchSize] is not greater than zero, when
+  /// [maxRetries] is negative, when [syncTimeout] is not positive, or when any
+  /// [tableConfigs] entry carries a non-positive `batchSize` override.
+  SyncConfig({
     required this.tables,
     this.tableConfigs = const {},
     this.defaultConflictResolution = ConflictResolution.lastWriteWins,
@@ -71,7 +90,7 @@ class SyncConfig {
     this.syncTimeout = const Duration(seconds: 60),
     this.autoSyncOnConnectivity = true,
     this.backgroundSyncEnabled = false,
-    this.batchSize = 100,
+    int batchSize = 100,
     this.batchPushEnabled = false,
     this.enableLocalEncryption = false,
     this.customConflictResolvers,
@@ -83,7 +102,28 @@ class SyncConfig {
     this.retryBaseDelay = const Duration(seconds: 1),
     this.retryMaxDelay = const Duration(seconds: 60),
     this.logger,
-  });
+  }) : batchSize = _validateBatchSize(batchSize, 'batchSize') {
+    if (maxRetries < 0) {
+      throw ArgumentError.value(maxRetries, 'maxRetries', 'Must be >= 0.');
+    }
+    if (syncTimeout <= Duration.zero) {
+      throw ArgumentError.value(
+        syncTimeout,
+        'syncTimeout',
+        'Must be greater than zero.',
+      );
+    }
+    for (final entry in tableConfigs.entries) {
+      final override = entry.value.batchSize;
+      if (override != null && override <= 0) {
+        throw ArgumentError.value(
+          override,
+          'tableConfigs[${entry.key}].batchSize',
+          'Must be greater than zero.',
+        );
+      }
+    }
+  }
 
   /// Creates a configuration for a single table.
   factory SyncConfig.forTable(
