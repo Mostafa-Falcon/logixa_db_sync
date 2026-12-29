@@ -12,7 +12,13 @@ abstract interface class RemoteDatabase {
   /// Closes active realtime subscriptions and disconnects.
   Future<void> disconnect();
 
-  /// Fetches a page of rows changed after [since], ordered by `updated_at`.
+  /// Fetches a page of rows changed after [since], ordered by
+  /// [remoteRowChangeTime] (the later of `updated_at` and `deleted_at`), then
+  /// `id`.
+  ///
+  /// Prefer [KeysetRemoteDatabase.getChangesAfter] when the remote supports
+  /// it: offset pagination can skip rows when another client writes while the
+  /// pages are being read.
   Future<List<Map<String, dynamic>>> getChangesSince(
     String tableName,
     DateTime since, {
@@ -68,13 +74,54 @@ abstract interface class RemoteDatabase {
   Future<void> dispose();
 }
 
+/// Effective change timestamp of a sync row: the later of `updated_at` and
+/// `deleted_at` (a soft delete can land after the last edit, or a tombstone
+/// can be cleared without bumping `updated_at`).
+///
+/// This is the single ordering key shared by every pull implementation
+/// (`SupabaseRemote`, `SyncEngine._rowChangeTime`, and any custom
+/// [KeysetRemoteDatabase]), so the keyset cursor and the remote page order can
+/// never disagree.
+///
+/// Accepts epoch milliseconds (`num` or numeric string), ISO-8601 strings and
+/// [DateTime] values. Returns `null` when neither column is set.
+DateTime? remoteRowChangeTime(Map<String, dynamic> row) {
+  final updated = _parseChangeTimestamp(row['updated_at']);
+  final deleted = _parseChangeTimestamp(row['deleted_at']);
+  if (updated == null) return deleted;
+  if (deleted == null) return updated;
+  return deleted.isAfter(updated) ? deleted : updated;
+}
+
+DateTime? _parseChangeTimestamp(Object? value) {
+  if (value == null) return null;
+  if (value is DateTime) return value;
+  if (value is num) {
+    return DateTime.fromMillisecondsSinceEpoch(value.toInt(), isUtc: true);
+  }
+  final text = value.toString();
+  final ms = int.tryParse(text);
+  if (ms != null) {
+    return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true);
+  }
+  return DateTime.tryParse(text)?.toUtc();
+}
+
 /// Optional [RemoteDatabase] capability providing deterministic keyset
-/// pagination `(updated_at, id)` instead of offset pagination.
+/// pagination `(change time, id)` instead of offset pagination.
+///
+/// The change time is [remoteRowChangeTime] (`max(updated_at, deleted_at)`),
+/// the same value the engine advances its cursor with.
 // Retained as a focused capability mixin/interface.
 // ignore: one_member_abstracts
 abstract interface class KeysetRemoteDatabase implements RemoteDatabase {
-  /// Fetches rows strictly after `(since, afterId)` ordered by
-  /// `updated_at ASC, id ASC`.
+  /// Fetches rows strictly after the keyset position `(since, afterId)`,
+  /// ordered by change time (`max(updated_at, deleted_at)`) `ASC`, then
+  /// `id ASC`.
+  ///
+  /// A row is returned when its change time is later than [since], or equal
+  /// to [since] and its `id` is greater than [afterId] (when [afterId] is
+  /// non-null).
   Future<List<Map<String, dynamic>>> getChangesAfter(
     String tableName,
     DateTime since, {

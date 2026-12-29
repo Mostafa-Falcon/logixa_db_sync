@@ -388,6 +388,309 @@ void main() {
     });
   });
 
+  group('keyset pagination across pages', () {
+    /// Builds an engine over a shared [remote] so restart tests can reuse the
+    /// same server-side data with a fresh engine + local database.
+    Future<(SyncEngine, MemoryLocalDatabase, FakeRemoteDatabase)> setup({
+      FakeRemoteDatabase? remote,
+      int pageSize = 2,
+    }) async {
+      final local = MemoryLocalDatabase();
+      await local.open();
+      await local.createTable('tasks', const ['title TEXT', 'done INTEGER']);
+      final r = remote ?? FakeRemoteDatabase();
+      final config = SyncConfig.forTables(const ['tasks'], batchSize: pageSize);
+      final engine = SyncEngine(
+        config: config,
+        localDb: local,
+        remoteDb: r,
+        changeTracker: ChangeTracker(local),
+        conflictResolver: DefaultConflictResolver(
+          defaultStrategy: config.defaultConflictResolution,
+        ),
+        queue: SyncQueue(local),
+      );
+      await engine.initialize();
+      return (engine, local, r);
+    }
+
+    test('live rows, tombstones and ties are all pulled across pages', () async {
+      final (engine, local, remote) = await setup();
+      addTearDown(engine.dispose);
+
+      // Page size 2 forces several keyset pages. The rows mix live rows and
+      // soft deletes; two rows share a timestamp so the id tie-break is
+      // exercised.
+      final base = DateTime.now().millisecondsSinceEpoch - 300000;
+      remote
+        ..putRemote('tasks', {'id': 'a1', 'title': 'live 1'}, timestampMs: base)
+        ..putRemote('tasks', {
+          'id': 'a2',
+          'title': 'live 2',
+        }, timestampMs: base + 1000)
+        ..putRemote('tasks', {
+          'id': 'a3',
+          'title': 'deleted 1',
+          'deleted_at': base + 2000,
+        }, timestampMs: base + 1500)
+        ..putRemote('tasks', {
+          'id': 'a4',
+          'title': 'live 3',
+        }, timestampMs: base + 2000)
+        ..putRemote('tasks', {
+          'id': 'a5',
+          'title': 'live 4',
+        }, timestampMs: base + 2000)
+        ..putRemote('tasks', {
+          'id': 'a6',
+          'title': 'deleted 2',
+          'deleted_at': base + 4000,
+        }, timestampMs: base + 3000);
+
+      final result = await engine.syncAll();
+
+      // a3 and a6 are tombstones the local store never had: they are skipped
+      // (not applied) but must still be consumed by the cursor. a1..a5 live.
+      final all = await local.getAll('tasks');
+      expect(all.map((r) => r['id']).toSet(), {'a1', 'a2', 'a4', 'a5'});
+      expect(result['tasks']!.downloaded, 4);
+      // Cursor advanced to the latest change time (a6 tombstone at base+4000).
+      expect(engine.tableCursors['tasks']!.millisecondsSinceEpoch, base + 4000);
+    });
+
+    test(
+      'a tombstone created while paging is not skipped by the cursor',
+      () async {
+        final (engine, local, remote) = await setup();
+        addTearDown(engine.dispose);
+
+        final base = DateTime.now().millisecondsSinceEpoch - 300000;
+        remote
+          ..putRemote('tasks', {
+            'id': 'b1',
+            'title': 'live 1',
+          }, timestampMs: base)
+          ..putRemote('tasks', {
+            'id': 'b2',
+            'title': 'live 2',
+          }, timestampMs: base + 1000)
+          ..putRemote('tasks', {
+            'id': 'b3',
+            'title': 'live 3',
+          }, timestampMs: base + 2000);
+
+        final first = await engine.syncAll();
+        expect(first['tasks']!.downloaded, 3);
+
+        // Another client soft-deletes b1 at a later time. The tombstone's
+        // deleted_at (base+9000) is far ahead of its updated_at (base).
+        remote.putRemote('tasks', {
+          'id': 'b1',
+          'title': 'live 1',
+          'deleted_at': base + 9000,
+        }, timestampMs: base);
+
+        final second = await engine.syncAll();
+        expect(second['tasks']!.deleted, 1);
+        expect(await local.getById('tasks', 'b1'), isNull);
+        expect(
+          engine.tableCursors['tasks']!.millisecondsSinceEpoch,
+          base + 9000,
+        );
+      },
+    );
+
+    test('a concurrent edit landing mid-pagination is not lost', () async {
+      final (engine, local, remote) = await setup();
+      addTearDown(engine.dispose);
+
+      final base = DateTime.now().millisecondsSinceEpoch - 300000;
+      remote
+        ..putRemote('tasks', {'id': 'c1', 'title': 'v1'}, timestampMs: base)
+        ..putRemote('tasks', {
+          'id': 'c2',
+          'title': 'v1',
+        }, timestampMs: base + 1000)
+        ..putRemote('tasks', {
+          'id': 'c3',
+          'title': 'v1',
+        }, timestampMs: base + 2000)
+        ..putRemote('tasks', {
+          'id': 'c4',
+          'title': 'v1',
+        }, timestampMs: base + 3000);
+
+      // On the second page request, another client edits c2 (moving it past
+      // the cursor). The page must still return it with the new title.
+      remote.onGetChangesAfter = (table, since, afterId) {
+        if (remote.getChangesAfterCalls == 2) {
+          remote.putRemote('tasks', {
+            'id': 'c2',
+            'title': 'v2',
+          }, timestampMs: base + 5000);
+        }
+      };
+
+      await engine.syncAll();
+
+      final row = await local.getById('tasks', 'c2');
+      expect(row!['title'], 'v2');
+      expect(engine.tableCursors['tasks']!.millisecondsSinceEpoch, base + 5000);
+    });
+
+    test(
+      'a connection loss mid-pull resumes from the last page cursor',
+      () async {
+        final (engine, local, remote) = await setup();
+        addTearDown(engine.dispose);
+
+        final base = DateTime.now().millisecondsSinceEpoch - 300000;
+        remote
+          ..putRemote('tasks', {'id': 'd1', 'title': '1'}, timestampMs: base)
+          ..putRemote('tasks', {
+            'id': 'd2',
+            'title': '2',
+          }, timestampMs: base + 1000)
+          ..putRemote('tasks', {
+            'id': 'd3',
+            'title': '3',
+          }, timestampMs: base + 2000)
+          ..putRemote('tasks', {
+            'id': 'd4',
+            'title': '4',
+          }, timestampMs: base + 3000);
+
+        // Drop the connection right after the first page has been fetched.
+        remote.onGetChangesAfter = (table, since, afterId) {
+          if (remote.getChangesAfterCalls == 1) {
+            remote.isConnected = false;
+          }
+        };
+
+        await engine.syncAll();
+        remote.onGetChangesAfter = null;
+
+        // Only the first page (d1, d2) landed before the connection dropped.
+        final afterDrop = await local.getAll('tasks');
+        expect(afterDrop.map((r) => r['id']).toSet(), {'d1', 'd2'});
+
+        // Reconnect and sync again: the remaining rows are pulled.
+        remote.isConnected = true;
+        await engine.syncAll();
+        final all = await local.getAll('tasks');
+        expect(all.map((r) => r['id']).toSet(), {'d1', 'd2', 'd3', 'd4'});
+      },
+    );
+
+    test(
+      'a restart resumes from the persisted cursor without duplicates',
+      () async {
+        final remote = FakeRemoteDatabase();
+        final base = DateTime.now().millisecondsSinceEpoch - 300000;
+        remote
+          ..putRemote('tasks', {'id': 'e1', 'title': '1'}, timestampMs: base)
+          ..putRemote('tasks', {
+            'id': 'e2',
+            'title': '2',
+          }, timestampMs: base + 1000)
+          ..putRemote('tasks', {
+            'id': 'e3',
+            'title': '3',
+          }, timestampMs: base + 2000);
+
+        final (engine1, local1, _) = await setup(remote: remote);
+        await engine1.syncAll();
+        expect(
+          engine1.tableCursors['tasks']!.millisecondsSinceEpoch,
+          base + 2000,
+        );
+        await engine1.dispose();
+
+        // New engine on the same local store: cursor is restored and the second
+        // pull returns nothing new.
+        final engine2 = SyncEngine(
+          config: SyncConfig.forTables(const ['tasks'], batchSize: 2),
+          localDb: local1,
+          remoteDb: remote,
+          changeTracker: ChangeTracker(local1),
+          conflictResolver: DefaultConflictResolver(),
+          queue: SyncQueue(local1),
+        );
+        await engine2.initialize();
+        addTearDown(engine2.dispose);
+
+        expect(
+          engine2.tableCursors['tasks']!.millisecondsSinceEpoch,
+          base + 2000,
+        );
+        final second = await engine2.syncAll();
+        expect(second['tasks']!.downloaded, 0);
+        expect(await local1.getAll('tasks'), hasLength(3));
+
+        // A new row after the restart is still pulled.
+        remote.putRemote('tasks', {
+          'id': 'e4',
+          'title': '4',
+        }, timestampMs: base + 4000);
+        final third = await engine2.syncAll();
+        expect(third['tasks']!.downloaded, 1);
+        expect(await local1.getById('tasks', 'e4'), isNotNull);
+      },
+    );
+
+    test(
+      'rows whose updated_at is newer than deleted_at sort by updated_at',
+      () async {
+        final (engine, local, remote) = await setup();
+        addTearDown(engine.dispose);
+
+        final base = DateTime.now().millisecondsSinceEpoch - 300000;
+        // A tombstone restored: updated_at (base+5000) is later than
+        // deleted_at (base+1000). Its change time must be base+5000.
+        remote
+          ..putRemote('tasks', {
+            'id': 'f1',
+            'title': 'restored',
+            'deleted_at': base + 1000,
+          }, timestampMs: base + 5000)
+          // A normal live row earlier than the restored one.
+          ..putRemote('tasks', {
+            'id': 'f2',
+            'title': 'live',
+          }, timestampMs: base + 2000);
+
+        await engine.syncAll();
+        expect(
+          engine.tableCursors['tasks']!.millisecondsSinceEpoch,
+          base + 5000,
+        );
+        // The restored row still carries deleted_at, so it is treated as
+        // deleted and not materialised locally.
+        expect(await local.getById('tasks', 'f1'), isNull);
+        expect(await local.getById('tasks', 'f2'), isNotNull);
+      },
+    );
+  });
+
+  group('remoteRowChangeTime', () {
+    test('returns the later of updated_at and deleted_at', () {
+      final t1 = DateTime.utc(2026, 12, 28, 10);
+      final t2 = DateTime.utc(2026, 12, 28, 11);
+      expect(remoteRowChangeTime({'updated_at': t1}), t1);
+      expect(remoteRowChangeTime({'updated_at': t1, 'deleted_at': t2}), t2);
+      expect(remoteRowChangeTime({'updated_at': t2, 'deleted_at': t1}), t2);
+      expect(remoteRowChangeTime({}), isNull);
+    });
+
+    test('parses epoch milliseconds, numeric strings and ISO-8601', () {
+      final t = DateTime.utc(2026, 12, 28, 10);
+      final ms = t.millisecondsSinceEpoch;
+      expect(remoteRowChangeTime({'updated_at': ms}), t);
+      expect(remoteRowChangeTime({'updated_at': '$ms'}), t);
+      expect(remoteRowChangeTime({'updated_at': t.toIso8601String()}), t);
+    });
+  });
+
   group('crypto salt', () {
     test('a random salt is generated per adapter by default', () async {
       final first = AesGcmCryptoAdapter(

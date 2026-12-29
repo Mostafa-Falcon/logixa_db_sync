@@ -27,8 +27,15 @@ class FakeRemoteDatabase
   int updateCalls = 0;
   int deleteCalls = 0;
   int batchUpsertCalls = 0;
+  int getChangesAfterCalls = 0;
   DateTime? lastSince;
   String? lastChannel;
+
+  /// Optional hook invoked before each `getChangesAfter` page is served; used
+  /// by tests to simulate a connection loss or a concurrent remote write in a
+  /// deterministic way.
+  void Function(String tableName, DateTime since, String? afterId)?
+  onGetChangesAfter;
 
   @override
   Future<void> connect() async {}
@@ -48,9 +55,7 @@ class FakeRemoteDatabase
     await _latency();
     final sinceUs = since.microsecondsSinceEpoch;
     final rows = tables[tableName]?.values.where((row) {
-      final updated = _toUs(row['updated_at']);
-      final deleted = _toUs(row['deleted_at']);
-      return updated > sinceUs || deleted > sinceUs;
+      return _changeTimeUs(row) > sinceUs;
     }).toList();
     if (rows == null) return [];
     rows.sort(_byChangeOrder);
@@ -70,6 +75,8 @@ class FakeRemoteDatabase
     List<String>? columns,
   }) async {
     lastSince = since;
+    getChangesAfterCalls++;
+    onGetChangesAfter?.call(tableName, since, afterId);
     await _latency();
     final sinceUs = since.microsecondsSinceEpoch;
     final rows = tables[tableName]?.values.where((row) {
@@ -86,12 +93,12 @@ class FakeRemoteDatabase
     return rows.take(limit).map(Map<String, dynamic>.from).toList();
   }
 
-  /// Effective change timestamp: `deleted_at` wins over `updated_at`, matching
-  /// the remote query order (`deleted_at asc, id asc`).
+  /// Effective change timestamp: `max(updated_at, deleted_at)`, matching
+  /// [remoteRowChangeTime] and the keyset order the engine pages by.
   static int _changeTimeUs(Map<String, dynamic> row) {
+    final updated = _toUs(row['updated_at']);
     final deleted = _toUs(row['deleted_at']);
-    if (deleted > 0) return deleted;
-    return _toUs(row['updated_at']);
+    return updated >= deleted ? updated : deleted;
   }
 
   static int _byChangeOrder(Map<String, dynamic> a, Map<String, dynamic> b) {

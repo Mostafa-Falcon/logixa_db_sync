@@ -42,7 +42,7 @@ Changes.
 
 ```yaml
 dependencies:
-  logixa_db_sync: ^3.1.1
+  logixa_db_sync: ^3.2.0
   supabase_flutter: ^2.0.0
 ```
 
@@ -123,6 +123,12 @@ create trigger tasks_updated_at
 > Realtime `DELETE` events (enabled by default) or by using
 > `SupabaseRemote(..., deleteMode: RemoteDeleteMode.soft)` with server-side
 > `deleted_at` tombstones. If you disable realtime, prefer soft deletes.
+
+> **Pull order:** the pull cursor and the remote keyset query share one
+> ordering key, `max(updated_at, deleted_at)`. A soft delete moves a row to
+> the end of the order even when `updated_at` is not bumped, and a restore
+> whose `updated_at` is newer sorts by that edit. Keep both columns maintained
+> on the server (the trigger above) so tombstones stay ordered correctly.
 
 Disable realtime globally with `realtimeEnabled: false` or per table with
 `TableSyncConfig(realtimeEnabled: false)`.

@@ -91,39 +91,99 @@ class SupabaseRemote
     List<String>? columns,
   }) async {
     final table = SqlIdentifier.validate(tableName, label: 'tableName');
-    final sinceIso = since.toUtc().toIso8601String();
     final select = _selectColumns(columns);
-    final filter = afterId == null
-        ? _changedAfterFilter(sinceIso)
-        : '$_changeOrderColumn.gt."$sinceIso",'
-              'and($_changeOrderColumn.eq."$sinceIso",id.gt."$afterId")';
-    final response = await _client
-        .from(table)
-        .select(select)
-        .or(filter)
-        .order(_changeOrderColumn, ascending: true)
+
+    // The effective change time is `max(updated_at, deleted_at)`. PostgREST
+    // cannot `ORDER BY GREATEST(...)`, so the page is the merge of the two
+    // disjoint cases:
+    //   * live rows    (deleted_at IS NULL)     ordered by updated_at, id
+    //   * deleted rows (deleted_at IS NOT NULL) ordered by deleted_at, id
+    // Each branch is filtered by the same keyset position `(since, afterId)`.
+    final liveRows = await _fetchKeysetBranch(
+      table: table,
+      select: select,
+      deletedBranch: false,
+      since: since,
+      afterId: afterId,
+      limit: limit,
+    );
+    final deletedRows = await _fetchKeysetBranch(
+      table: table,
+      select: select,
+      deletedBranch: true,
+      since: since,
+      afterId: afterId,
+      limit: limit,
+    );
+
+    final merged = [...liveRows, ...deletedRows]
+      ..sort((a, b) {
+        final byTime = _changeTime(a).compareTo(_changeTime(b));
+        if (byTime != 0) return byTime;
+        return a['id'].toString().compareTo(b['id'].toString());
+      });
+    return merged.take(limit).toList();
+  }
+
+  /// Effective change time of [row] for ordering and cursor comparison.
+  DateTime _changeTime(Map<String, dynamic> row) =>
+      remoteRowChangeTime(row) ?? DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Column the pull cursor is ordered by for offset pagination.
+  ///
+  /// The keyset path ([getChangesAfter]) merges two disjoint branches ordered
+  /// by `updated_at` (live rows) and `deleted_at` (soft-deleted rows); see
+  /// [remoteRowChangeTime] for the shared ordering key.
+  static const String _changeOrderColumn = 'updated_at';
+
+  /// Fetches one branch of the keyset page.
+  ///
+  /// [deletedBranch] false selects live rows ordered by `updated_at`; true
+  /// selects soft-deleted rows ordered by `deleted_at`. The keyset position is
+  /// `(since, afterId)` — the last row of the previous page — so a branch
+  /// returns rows whose order column is later than [since], or equal to
+  /// [since] with a greater `id`.
+  ///
+  /// The scope is a plain column filter (`deleted_at=is.null` /
+  /// `deleted_at=not.is.null`), so it combines with the keyset `or` as a
+  /// top-level AND, exactly like the rest of the PostgREST query.
+  Future<List<Map<String, dynamic>>> _fetchKeysetBranch({
+    required String table,
+    required String select,
+    required bool deletedBranch,
+    required DateTime since,
+    required String? afterId,
+    required int limit,
+  }) async {
+    final orderColumn = deletedBranch ? 'deleted_at' : 'updated_at';
+    final sinceIso = since.toUtc().toIso8601String();
+    var query = _client.from(table).select(select);
+    query = deletedBranch
+        ? query.filter('deleted_at', 'not.is', null)
+        : query.filter('deleted_at', 'is', null);
+    if (afterId == null) {
+      query = query.or('$orderColumn.gt."$sinceIso"');
+    } else {
+      query = query.or(
+        '$orderColumn.gt."$sinceIso",'
+        'and($orderColumn.eq."$sinceIso",id.gt."$afterId")',
+      );
+    }
+    final response = await query
+        .order(orderColumn, ascending: true)
         .order('id', ascending: true)
         .limit(limit);
     return List<Map<String, dynamic>>.from(response);
   }
 
-  /// Column the pull cursor is ordered by.
-  ///
-  /// The engine advances its cursor from `max(updated_at, deleted_at)` (see
-  /// `SyncEngine._rowChangeTime`), so the remote query must page on the exact
-  /// same value. Paging on `updated_at` alone silently skips soft-deleted rows
-  /// whose `deleted_at` is newer than their last edit, because the cursor
-  /// already points past their `updated_at`.
-  static const String _changeOrderColumn = 'deleted_at';
-
-  /// Filter matching rows changed after [sinceIso].
+  /// Filter matching rows changed after [sinceIso] (offset pagination).
   ///
   /// A row is a change when either its `updated_at` or its `deleted_at` is
   /// newer than the cursor; `deleted_at` is null for live rows, and Postgres
   /// treats a comparison against null as false, so live rows still match on
   /// `updated_at`.
   String _changedAfterFilter(String sinceIso) =>
-      'updated_at.gt."$sinceIso",$_changeOrderColumn.gt."$sinceIso"';
+      'updated_at.gt."$sinceIso",deleted_at.gt."$sinceIso"';
 
   @override
   Future<List<String>> upsertBatch(
@@ -193,9 +253,13 @@ class SupabaseRemote
   Future<int> delete(String tableName, String remoteId) async {
     final table = SqlIdentifier.validate(tableName, label: 'tableName');
     if (deleteMode == RemoteDeleteMode.soft) {
+      // Bump both columns so the tombstone is ordered by its delete time even
+      // if the table has no `deleted_at` trigger: the pull key is
+      // `max(updated_at, deleted_at)`.
+      final now = DateTime.now().toUtc().toIso8601String();
       final response = await _client
           .from(table)
-          .update({'deleted_at': DateTime.now().toUtc().toIso8601String()})
+          .update({'deleted_at': now, 'updated_at': now})
           .eq('id', remoteId)
           .select('id');
       return response.length;

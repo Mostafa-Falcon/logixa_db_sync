@@ -829,7 +829,7 @@ class SyncEngine {
         if (_disposed || _cancelRequested) break;
         await _applyRemoteRow(table, row, result: result);
         // Advance the cursor on the same key the remote query pages by
-        // (`deleted_at`, falling back to `updated_at`), so a soft delete that
+        // (the later of `updated_at` and `deleted_at`), so a soft delete that
         // lands after the last edit is never skipped on the next page.
         final updatedAt = _rowChangeTime(row);
         lastBatchTime = updatedAt;
@@ -881,8 +881,8 @@ class SyncEngine {
 
     final remoteId = row['id']?.toString();
     if (remoteId == null || remoteId.isEmpty) return;
-    // Same ordering key as the remote query: a soft delete carries the newer
-    // timestamp in `deleted_at`, so it must win over a stale `updated_at`.
+    // Same ordering key as the remote query: the later of `updated_at` and
+    // `deleted_at`, so a soft delete always wins over a stale `updated_at`.
     final remoteUpdatedAt = _rowChangeTime(row);
     final remoteDeleted =
         row['deleted_at'] != null || row['_is_deleted'] == true;
@@ -1615,19 +1615,16 @@ class SyncEngine {
 
   /// Timestamp that places [row] in the pull order.
   ///
-  /// Mirrors the remote keyset query: rows are ordered by `deleted_at` first
-  /// and `updated_at` only as the fallback for live rows (a soft delete does
-  /// not bump `updated_at`). Taking `updated_at` first — as the engine used to
-  /// do — makes a soft-deleted row look older than the cursor that was just
-  /// advanced past its `deleted_at`, so the next page silently skips it.
+  /// Shared with the remote keyset query through [remoteRowChangeTime]: the
+  /// later of `updated_at` and `deleted_at`. A soft delete that lands after
+  /// the last edit moves the row forward in the order; a tombstone whose
+  /// `updated_at` is newer (restore) does not move it backwards. Using the
+  /// same key on both sides means the keyset cursor can never skip a row.
   ///
   /// The returned value is always non-null so the cursor can advance on every
   /// row; rows without either timestamp sort before every real timestamp.
-  DateTime _rowChangeTime(Map<String, dynamic> row) {
-    final deleted = _parseDateTime(row['deleted_at']);
-    if (deleted != null) return deleted;
-    return _parseDateTime(row['updated_at']) ?? _epoch;
-  }
+  DateTime _rowChangeTime(Map<String, dynamic> row) =>
+      remoteRowChangeTime(row) ?? _epoch;
 
   static final DateTime _epoch = DateTime.fromMillisecondsSinceEpoch(0);
 }

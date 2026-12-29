@@ -1,5 +1,30 @@
 # Changelog
 
+## 3.2.0
+
+- **Keyset pagination now uses one shared change key: `max(updated_at,
+  deleted_at)`.** `SupabaseRemote.getChangesAfter` used to order and filter
+  pages by `deleted_at` alone while the engine advanced its cursor from
+  `deleted_at ?? updated_at`, so live rows (whose `deleted_at` is `NULL`)
+  sorted after every tombstone and were skipped on the next page once the
+  cursor had moved past their `updated_at`. The new `remoteRowChangeTime`
+  helper is the single ordering key used by the remote query, the engine
+  cursor, realtime catch-up and `FakeRemoteDatabase`, so the page order and
+  the cursor can no longer disagree.
+  - `SupabaseRemote.getChangesAfter` fetches the two disjoint cases — live
+    rows ordered by `updated_at`, soft-deleted rows ordered by `deleted_at` —
+    each filtered by the same `(since, afterId)` keyset position, then merges
+    and sorts them by the effective change time before truncating to `limit`.
+  - `KeysetRemoteDatabase.getChangesAfter` is documented in terms of the
+    effective change time; the `(updated_at, id)` wording is gone.
+  - `SupabaseRemote.delete` in soft mode bumps both `deleted_at` and
+    `updated_at`, so a tombstone sorts by its delete time even without a
+    database trigger.
+- **Added multi-page regression tests** for live rows, tombstones, equal
+  timestamps, concurrent edits during pagination, a connection loss mid-pull
+  and a restart resuming from the persisted cursor.
+- **Fixed the README install snippet** (now `^3.2.0`).
+
 ## 3.1.2
 
 > **Note on 3.1.1.** Version 3.1.1 was published to pub.dev before this work
