@@ -6,7 +6,8 @@ import 'package:logixa_db_sync/src/models/sync_operation.dart';
 import 'package:logixa_db_sync/src/models/sync_record.dart';
 
 /// In-memory [LocalDatabase] for tests, prototypes, and ephemeral caches.
-class MemoryLocalDatabase implements BulkFetchLocalDatabase {
+class MemoryLocalDatabase
+    implements BulkFetchLocalDatabase, TransactionalSyncLocalDatabase {
   /// Creates an in-memory database with the given name.
   MemoryLocalDatabase({this.databaseName = 'memory_db'});
 
@@ -372,6 +373,20 @@ class MemoryLocalDatabase implements BulkFetchLocalDatabase {
   @override
   Future<void> deleteOperation(String id) async {
     _operations.remove(id);
+  }
+
+  /// Atomically stores [mapping] and drops queued operation [operationId].
+  ///
+  /// The in-memory maps are mutated in one synchronous step, so no observer
+  /// can see the mapping without the deletion or the other way round.
+  @override
+  Future<void> saveSyncRecordAndDeleteOperation(
+    SyncRecord mapping,
+    String operationId,
+  ) async {
+    final table = SqlIdentifier.validate(mapping.tableName, label: 'tableName');
+    _syncRecords[_recordKey(table, mapping.localId)] = mapping;
+    _operations.remove(operationId);
   }
 
   Future<void> _markDirty(

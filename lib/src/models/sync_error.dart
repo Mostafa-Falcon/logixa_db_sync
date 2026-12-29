@@ -23,6 +23,10 @@ enum SyncErrorCode {
   /// The operation was cancelled by the application.
   cancelled,
 
+  /// The remote write succeeded but recording it in the local database
+  /// failed. The upload is queued for an idempotent local completion.
+  localCommit,
+
   /// Any other unexpected error.
   unknown,
 }

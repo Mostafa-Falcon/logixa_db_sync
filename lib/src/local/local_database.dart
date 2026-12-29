@@ -153,3 +153,29 @@ abstract interface class BulkFetchLocalDatabase implements LocalDatabase {
     bool includeDeleted = false,
   });
 }
+
+/// Optional [LocalDatabase] capability for committing a sync mapping and the
+/// removal of a queued operation in a single atomic unit.
+///
+/// The engine uses this when a queued operation has been delivered and the
+/// local mapping has to be marked clean in the same commit that drops the
+/// operation. Without the capability the engine falls back to two writes and
+/// compensates if the second one fails; see `SyncQueue.removeOperation`.
+///
+/// `SQLiteLocalDatabase` and `MemoryLocalDatabase` implement this interface.
+// Optional capability interface, intentionally focused.
+// ignore: one_member_abstracts
+abstract interface class TransactionalSyncLocalDatabase
+    implements LocalDatabase {
+  /// Atomically upserts [mapping] and deletes the queued operation [operationId]
+  /// in a single transaction.
+  ///
+  /// Either both writes become durable or neither does, so a crash can never
+  /// leave an operation that was already applied on the server without its
+  /// clean mapping, nor a clean mapping next to an operation that is still
+  /// pending.
+  Future<void> saveSyncRecordAndDeleteOperation(
+    SyncRecord mapping,
+    String operationId,
+  );
+}

@@ -16,7 +16,8 @@ import 'package:sqflite/sqflite.dart' as sqflite;
 /// Supports a pluggable `DatabaseFactory` and explicit `databasePath` for desktop and
 /// web deployments, schema migrations, indexed change tracking, and durable
 /// storage of sync metadata and the retry queue.
-class SQLiteLocalDatabase implements BulkFetchLocalDatabase {
+class SQLiteLocalDatabase
+    implements BulkFetchLocalDatabase, TransactionalSyncLocalDatabase {
   /// Creates a SQLite-backed local database.
   SQLiteLocalDatabase({
     required this.databaseName,
@@ -630,6 +631,30 @@ class SQLiteLocalDatabase implements BulkFetchLocalDatabase {
   @override
   Future<void> deleteOperation(String id) async {
     await _requireDb.delete(_syncQueueTable, where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// Atomically upserts [mapping] and deletes queued operation [operationId].
+  ///
+  /// Both statements run inside one SQLite transaction: a crash (or a failing
+  /// constraint) rolls the whole commit back, so the mapping and the queue can
+  /// never disagree about whether the operation was delivered.
+  @override
+  Future<void> saveSyncRecordAndDeleteOperation(
+    SyncRecord mapping,
+    String operationId,
+  ) async {
+    await _requireDb.transaction((tx) async {
+      await tx.insert(
+        _syncRecordsTable,
+        _syncRecordToMap(mapping),
+        conflictAlgorithm: sqflite.ConflictAlgorithm.replace,
+      );
+      await tx.delete(
+        _syncQueueTable,
+        where: 'id = ?',
+        whereArgs: [operationId],
+      );
+    });
   }
 
   Future<void> _markDirty(

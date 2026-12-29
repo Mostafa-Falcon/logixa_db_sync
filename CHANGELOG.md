@@ -1,5 +1,45 @@
 # Changelog
 
+## 3.3.0
+
+- **Crash-consistent local commit (P0).** Completing a queued operation used
+  to delete the queue entry and then mark the mapping clean as two separate
+  writes; a crash between them could lose the acknowledgement or re-apply the
+  operation on the next launch. The engine now commits both in one step.
+  - New capability interface `TransactionalSyncLocalDatabase` (extends
+    `LocalDatabase`) with `saveSyncRecordAndDeleteOperation(mapping,
+    operationId)`. `SQLiteLocalDatabase` runs both writes in a single
+    `sqflite` transaction; `MemoryLocalDatabase` applies them together.
+  - `SyncQueue.removeOperation` gained optional `withMapping`,
+    `previousMapping` and `clearRetryWindow` parameters. When the database
+    supports the capability the mapping upsert and the queue delete are
+    atomic. For plain `LocalDatabase` implementations the mapping is saved
+    first and rolled back to `previousMapping` if the delete fails, and a
+    failed commit clears the retry window so the next pass retries at once.
+  - `SyncEngine._completeOperationAtomically` replaces
+    `_markMappingCleanIfUnchanged`: the clean mapping and the queue removal
+    are committed together, while a row edited again while in flight keeps
+    its dirty flag.
+  - Deletes commit in the safe order: local hard delete first, then the queue
+    entry, so a crash in between leaves an orphan that `initialize()`
+    discards.
+- **Orphaned queue entries are reconciled on `initialize()`.** Entries left
+  behind after a completed commit (clean mapping, or a delete whose row and
+  mapping are already gone) are discarded instead of being replayed; genuine
+  pending operations are untouched.
+- **Delivered uploads that fail to record locally are queued.** If the remote
+  write succeeds but the local bookkeeping throws, the engine enqueues an
+  idempotent operation (new `SyncErrorCode.localCommit`) instead of
+  re-uploading blindly on the next pass.
+- **Queued inserts are idempotent.** `_executeOperation` now probes the
+  remote row by id when an insert fails, so a retry after a lost
+  acknowledgement adopts the stored row instead of failing or duplicating it.
+- Added `test/crash_recovery_test.dart` (9 tests): lost acknowledgements for
+  insert/update/delete, rollback between mapping write and queue delete, a
+  delivered upload that fails to commit locally, orphan reconciliation,
+  atomic SQLite commit with rollback on failure, and an end-to-end SQLite
+  restart. Total suite: 96/96 passing, `flutter analyze --fatal-infos` clean.
+
 ## 3.2.1
 
 - **Server-side idempotency requirement documented (P0).** The README now

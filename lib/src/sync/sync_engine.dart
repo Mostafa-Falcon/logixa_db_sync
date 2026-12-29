@@ -113,6 +113,10 @@ class SyncEngine {
   bool get isSyncing => _activeSyncCount > 0;
 
   /// Loads persisted queue entries, queued commands, and per-table cursors.
+  ///
+  /// Queue entries left behind by a crash after the remote call succeeded are
+  /// reconciled here (see [_reconcileOrphanedOperations]) so they are never
+  /// replayed blindly.
   Future<void> initialize() async {
     await queue.load();
     await commandQueue?.load();
@@ -124,6 +128,7 @@ class SyncEngine {
         _cursors[table] = parsed;
       }
     }
+    await _reconcileOrphanedOperations();
   }
 
   /// Registers a custom local handler for queued [SyncCommand] executions.
@@ -339,12 +344,18 @@ class SyncEngine {
       if (_disposed || _cancelRequested || !remoteDb.isConnected) break;
       try {
         final resolvedRemoteId = await _executeOperation(operation);
-        await queue.removeOperation(operation.id);
         if (operation.type == SyncOperationType.delete &&
             operation.localId != null) {
+          // A delete has no mapping to keep: drop the local row and its
+          // mapping first, then the queue entry. If the process dies before
+          // the entry is removed, initialize() discards the orphan because the
+          // local row and mapping are already gone.
           await localDb.hardDelete(operation.tableName, operation.localId!);
+          await queue.removeOperation(operation.id);
         } else {
-          await _markMappingCleanIfUnchanged(
+          // Mark the mapping clean and drop the queue entry in one commit so
+          // a crash between the two writes cannot re-apply the operation.
+          await _completeOperationAtomically(
             operation,
             resolvedRemoteId: resolvedRemoteId,
           );
@@ -1216,7 +1227,12 @@ class SyncEngine {
     } on Object catch (error) {
       final syncError = SyncError.fromObject(error, tableName: table);
       result.errors.add(syncError.toString());
-      await _enqueueFailedUpload(table, row, syncError);
+      // A delivered upload that only failed to record locally already queued
+      // its own idempotent completion (see _enqueueDeliveredUpload); queueing
+      // it again here would overwrite that entry's `notBefore` and remoteId.
+      if (syncError.code != SyncErrorCode.localCommit) {
+        await _enqueueFailedUpload(table, row, syncError);
+      }
       _emit(
         SyncEvent(
           type: SyncEventType.syncFailed,
@@ -1280,7 +1296,7 @@ class SyncEngine {
           remoteDb.insert(table, payload, idempotencyKey: localId),
           table,
         );
-      } on Object catch (_) {
+      } on Object {
         // Idempotent recovery: if a previous insert succeeded but its response
         // was lost, adopt the existing remote row instead of duplicating it.
         final existing = await remoteDb.getById(table, localId);
@@ -1306,13 +1322,68 @@ class SyncEngine {
       }
     }
 
-    await _markUploadedRowClean(
-      table,
-      localId: localId,
-      remoteId: remoteId,
-      uploadedUpdatedAt: _parseDateTime(payload['updated_at']),
-    );
+    try {
+      await _markUploadedRowClean(
+        table,
+        localId: localId,
+        remoteId: remoteId,
+        uploadedUpdatedAt: _parseDateTime(payload['updated_at']),
+      );
+    } on Object {
+      // The remote write already succeeded. If recording it locally fails,
+      // queue the acknowledgement instead of re-uploading on the next pass:
+      // the queued operation is idempotent and simply finishes the commit.
+      // The delivery is reported as a failure so the caller does not count it
+      // as uploaded and the queued operation is the single source of truth.
+      await _enqueueDeliveredUpload(
+        table,
+        row,
+        remoteId: remoteId,
+        payload: payload,
+      );
+      throw SyncError(
+        'Upload for $table/$localId was delivered remotely but could not be '
+        'recorded locally; queued to finish the local commit.',
+        code: SyncErrorCode.localCommit,
+        tableName: table,
+      );
+    }
     result.uploaded++;
+  }
+
+  /// Queues an upload that was delivered remotely but could not be recorded
+  /// locally, so the durable queue completes the local commit on the next pass.
+  Future<void> _enqueueDeliveredUpload(
+    String table,
+    Map<String, dynamic> row, {
+    required String remoteId,
+    required Map<String, dynamic> payload,
+  }) async {
+    final localId = row['id'].toString();
+    final mapping = await localDb.getSyncRecord(table, localId);
+    final isDeleted = row['_is_deleted'] == true || row['deleted_at'] != null;
+    final type = isDeleted
+        ? SyncOperationType.delete
+        : mapping?.remoteId == null
+        ? SyncOperationType.insert
+        : SyncOperationType.update;
+    final id = '${table}_${localId}_${type.name}';
+    final existing = queue.pendingOperations
+        .where((op) => op.id == id)
+        .firstOrNull;
+    await queue.enqueue(
+      SyncOperation(
+        id: id,
+        tableName: table,
+        type: type,
+        data: isDeleted ? null : payload,
+        localId: localId,
+        remoteId: mapping?.remoteId ?? remoteId,
+        createdAt: existing?.createdAt ?? DateTime.now(),
+        retryCount: existing?.retryCount ?? 0,
+        idempotencyKey: mapping?.remoteId ?? remoteId,
+      ),
+    );
   }
 
   /// Records a successful upload for [localId] without losing concurrent edits.
@@ -1430,14 +1501,30 @@ class SyncEngine {
   Future<String?> _executeOperation(SyncOperation operation) async {
     switch (operation.type) {
       case SyncOperationType.insert:
-        return _withTimeout(
-          remoteDb.insert(
+        try {
+          return await _withTimeout(
+            remoteDb.insert(
+              operation.tableName,
+              operation.data ?? const <String, dynamic>{},
+              idempotencyKey: operation.idempotencyKey,
+            ),
             operation.tableName,
-            operation.data ?? const <String, dynamic>{},
-            idempotencyKey: operation.idempotencyKey,
-          ),
-          operation.tableName,
-        );
+          );
+        } on Object {
+          // Idempotent recovery for queued inserts: the row may already exist
+          // remotely when a previous attempt succeeded but its response was
+          // lost (or when the upload was delivered and only the local commit
+          // failed). Adopt that row instead of failing or duplicating it.
+          final probeId = operation.remoteId ?? operation.localId;
+          if (probeId != null) {
+            final existing = await remoteDb.getById(
+              operation.tableName,
+              probeId,
+            );
+            if (existing != null) return existing['id'].toString();
+          }
+          rethrow;
+        }
       case SyncOperationType.update:
         if (operation.remoteId == null) {
           throw SyncError(
@@ -1472,28 +1559,95 @@ class SyncEngine {
     }
   }
 
-  Future<void> _markMappingCleanIfUnchanged(
+  /// Completes a delivered [operation] by saving the clean mapping and removing
+  /// the operation from the durable queue in one atomic step.
+  ///
+  /// The mapping is only cleared when the local row was not edited again while
+  /// the operation was queued; a newer local edit keeps the dirty flag so the
+  /// next pass uploads it.
+  Future<void> _completeOperationAtomically(
     SyncOperation operation, {
     String? resolvedRemoteId,
   }) async {
-    if (operation.localId == null) return;
+    if (operation.localId == null) {
+      await queue.removeOperation(operation.id);
+      return;
+    }
     final mapping = await localDb.getSyncRecord(
       operation.tableName,
       operation.localId!,
     );
-    if (mapping == null || !mapping.isDirty) return;
-    final opUpdatedAt = _parseDateTime(operation.data?['updated_at']);
-    if (opUpdatedAt != null && mapping.localUpdatedAt.isAfter(opUpdatedAt)) {
-      // The user edited the row again while the operation was queued.
+    if (mapping == null || !mapping.isDirty) {
+      await queue.removeOperation(operation.id);
       return;
     }
-    await localDb.saveSyncRecord(
-      mapping.copyWith(
-        isDirty: false,
-        remoteUpdatedAt: DateTime.now(),
-        remoteId: mapping.remoteId ?? resolvedRemoteId ?? operation.remoteId,
-      ),
+    final opUpdatedAt = _parseDateTime(operation.data?['updated_at']);
+    if (opUpdatedAt != null && mapping.localUpdatedAt.isAfter(opUpdatedAt)) {
+      // The user edited the row again while the operation was queued: keep
+      // the dirty flag and let the next pass upload the newer edit.
+      await queue.removeOperation(operation.id);
+      return;
+    }
+    final clean = mapping.copyWith(
+      isDirty: false,
+      remoteUpdatedAt: DateTime.now(),
+      remoteId: mapping.remoteId ?? resolvedRemoteId ?? operation.remoteId,
     );
+    await queue.removeOperation(
+      operation.id,
+      withMapping: clean,
+      previousMapping: mapping,
+      // The remote call already succeeded. If recording the commit fails, the
+      // retry must happen on the next pass rather than after the backoff of
+      // an earlier failure.
+      clearRetryWindow: true,
+    );
+  }
+
+  /// Resolves queue entries left behind by a crash or a failed commit.
+  ///
+  /// A process can die after the remote call succeeded but before the queue
+  /// entry was removed. On the next [initialize] such an entry is checked
+  /// against the local row:
+  ///
+  /// * the local row and its mapping are gone — the delete operation had
+  ///   already been applied locally, so the entry is discarded;
+  /// * the mapping is already clean — the operation was completed, only the
+  ///   queue row survived, so the entry is discarded;
+  /// * otherwise the entry is a genuine pending operation and is left alone.
+  Future<void> _reconcileOrphanedOperations() async {
+    for (final operation in queue.pendingOperations) {
+      final localId = operation.localId;
+      if (localId == null) continue;
+      final mapping = await localDb.getSyncRecord(operation.tableName, localId);
+      final row = await localDb.getById(
+        operation.tableName,
+        localId,
+        includeDeleted: true,
+      );
+      final bool orphan;
+      if (operation.type == SyncOperationType.delete) {
+        // A delete removes the row and its mapping before the queue entry is
+        // dropped, so either one still existing means the entry is pending.
+        orphan = mapping == null && row == null;
+      } else if (mapping != null) {
+        // The mapping is still dirty when the row was edited again after the
+        // operation was queued, so only a clean mapping marks it delivered.
+        orphan = !mapping.isDirty;
+      } else {
+        orphan = row == null;
+      }
+      if (!orphan) continue;
+      await queue.removeOperation(operation.id);
+      _emit(
+        SyncEvent(
+          type: SyncEventType.operationProcessed,
+          tableName: operation.tableName,
+          message: 'Discarded already-applied operation ${operation.id}',
+          timestamp: DateTime.now(),
+        ),
+      );
+    }
   }
 
   Future<T> _withTimeout<T>(Future<T> future, String tableName) =>

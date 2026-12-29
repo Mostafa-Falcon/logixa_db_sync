@@ -1,5 +1,6 @@
 import 'package:logixa_db_sync/src/local/local_database.dart';
 import 'package:logixa_db_sync/src/models/sync_operation.dart';
+import 'package:logixa_db_sync/src/models/sync_record.dart';
 
 /// Durable FIFO queue of retryable remote operations.
 ///
@@ -78,9 +79,90 @@ class SyncQueue {
   }
 
   /// Removes a stored operation by [id].
-  Future<void> removeOperation(String id) async {
+  ///
+  /// When [withMapping] is supplied and the database supports
+  /// [TransactionalSyncLocalDatabase], the mapping is saved and the operation
+  /// deleted in one atomic commit so a crash between the two writes cannot
+  /// leave the queue and the mapping out of step.
+  ///
+  /// For plain [LocalDatabase] implementations the mapping is saved first and
+  /// the operation deleted second. If the delete fails, the mapping is rolled
+  /// back to [previousMapping] so the operation stays queued instead of being
+  /// applied twice on the next pass.
+  ///
+  /// When [clearRetryWindow] is true the operation is re-persisted without
+  /// `notBefore` if the delete fails, so the next pass retries it right away
+  /// instead of waiting for the exponential backoff of a previous failure.
+  Future<void> removeOperation(
+    String id, {
+    SyncRecord? withMapping,
+    SyncRecord? previousMapping,
+    bool clearRetryWindow = false,
+  }) async {
+    final index = _operations.indexWhere((op) => op.id == id);
+    final db = localDb;
+    if (withMapping != null && db is TransactionalSyncLocalDatabase) {
+      try {
+        await db.saveSyncRecordAndDeleteOperation(withMapping, id);
+      } on Object {
+        if (clearRetryWindow) {
+          await _clearRetryWindow(db, index);
+        }
+        rethrow;
+      }
+      if (index != -1) _operations.removeAt(index);
+      return;
+    }
+    if (withMapping != null) {
+      await db.saveSyncRecord(withMapping);
+      try {
+        await db.deleteOperation(id);
+      } on Object {
+        if (previousMapping != null) {
+          await db.saveSyncRecord(previousMapping);
+        } else {
+          await db.deleteSyncRecord(withMapping.tableName, withMapping.localId);
+        }
+        if (clearRetryWindow) {
+          await _clearRetryWindow(db, index);
+        }
+        rethrow;
+      }
+      if (index != -1) _operations.removeAt(index);
+      return;
+    }
     _operations.removeWhere((op) => op.id == id);
-    await localDb.deleteOperation(id);
+    await db.deleteOperation(id);
+  }
+
+  /// Makes the queued operation at [index] due immediately by dropping its
+  /// retry window, both in memory and on disk.
+  ///
+  /// `copyWith(notBefore: null)` keeps the previous value, so the due copy is
+  /// built explicitly. A failure here must not mask the original error, which
+  /// is why the persistence error is swallowed.
+  Future<void> _clearRetryWindow(LocalDatabase db, int index) async {
+    if (index == -1) return;
+    final current = _operations[index];
+    final due = SyncOperation(
+      id: current.id,
+      tableName: current.tableName,
+      type: current.type,
+      data: current.data,
+      localId: current.localId,
+      remoteId: current.remoteId,
+      createdAt: current.createdAt,
+      retryCount: current.retryCount,
+      lastError: current.lastError,
+      idempotencyKey: current.idempotencyKey,
+    );
+    _operations[index] = due;
+    try {
+      await db.saveOperation(due);
+    } on Object {
+      // The original failure is rethrown by the caller; a storage error here
+      // only delays the retry until the persisted `notBefore` elapses.
+    }
   }
 
   /// Removes all operations from memory and disk.

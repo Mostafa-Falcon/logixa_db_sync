@@ -42,7 +42,7 @@ Changes.
 
 ```yaml
 dependencies:
-  logixa_db_sync: ^3.2.1
+  logixa_db_sync: ^3.3.0
   supabase_flutter: ^2.0.0
 ```
 
