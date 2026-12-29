@@ -3,6 +3,11 @@ include: package:very_good_analysis/analysis_options.yaml
 analyzer:
   exclude:
     - build/**
+    # `example/` is a separate package with its own pubspec and
+    # analysis_options.yaml; CI analyzes it in its own step. Excluding it here
+    # keeps `flutter analyze` (and the publish workflow) scoped to the library
+    # instead of resolving the example without its own package configuration.
+    - example/**
   language:
     strict-casts: true
     strict-raw-types: true
