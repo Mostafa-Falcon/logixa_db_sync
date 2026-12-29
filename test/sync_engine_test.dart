@@ -295,6 +295,64 @@ void main() {
       },
     );
 
+    test('retry after an unconfirmed insert adopts the remote row without duplicates', () async {
+      final (engine, local, remote) = await _setup(
+        config: SyncConfig.forTables(const ['tasks']),
+      );
+      addTearDown(engine.dispose);
+
+      await local.insert('tasks', const {'id': 'inv-1', 'title': 'Invoice'});
+      remote.failInsert = true;
+      final first = await engine.syncAll();
+      expect(first['tasks']!.hasErrors, isTrue);
+      expect(remote.tables['tasks'], isNull);
+
+      // Simulate the classic lost-acknowledgement window: the server stored
+      // the row under the idempotency key, but the client never saw the
+      // response and retried the same operation.
+      // The remote row is stamped a moment after the local row so the
+      // "edited while in flight" guard does not keep the mapping dirty.
+      remote.tables.putIfAbsent(
+        'tasks',
+        () => <String, Map<String, dynamic>>{},
+      )['inv-1'] = <String, dynamic>{
+        'id': 'inv-1',
+        'title': 'Invoice',
+        'updated_at': DateTime.now()
+            .add(const Duration(seconds: 1))
+            .millisecondsSinceEpoch,
+      };
+      remote.failInsert = false;
+      // Clear the retry window so the queued operation is due right now.
+      // `copyWith(notBefore: null)` keeps the old timestamp (null means "keep"
+      // in copyWith), so build the due operation explicitly.
+      final pending = engine.queue.pendingOperations.single;
+      await engine.queue.updateOperation(
+        pending.id,
+        SyncOperation(
+          id: pending.id,
+          tableName: pending.tableName,
+          type: pending.type,
+          data: pending.data,
+          localId: pending.localId,
+          remoteId: pending.remoteId,
+          createdAt: pending.createdAt,
+          idempotencyKey: pending.idempotencyKey,
+        ),
+      );
+
+      await engine.processQueue();
+
+      final rows = remote.tables['tasks']!;
+      expect(rows.keys.where((k) => k == 'inv-1'), hasLength(1));
+      expect(rows, hasLength(1));
+      expect(rows['inv-1']!['title'], 'Invoice');
+      final mapping = await local.getSyncRecord('tasks', 'inv-1');
+      expect(mapping!.isDirty, isFalse);
+      expect(mapping.remoteId, 'inv-1');
+      expect(engine.queue.isEmpty, isTrue);
+    });
+
     test('syncTable only synchronizes the requested table', () async {
       final (engine, local, remote) = await _setup(
         config: SyncConfig.forTables(const ['tasks', 'orders']),

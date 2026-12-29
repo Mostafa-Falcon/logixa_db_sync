@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.2.1
+
+- **Server-side idempotency requirement documented (P0).** The README now
+  states explicitly that a stable `idempotencyKey` on the retry queue only
+  guarantees delivery, not exactly-once execution: the server must enforce a
+  unique constraint on the idempotency column (or use the key as the row id)
+  inside the same transaction as the business write, so a retry after a lost
+  acknowledgement is a no-op. Invoices, ledger entries and balances are called
+  out as server-command territory, not generic `lastWriteWins` row sync.
+- Added an engine regression test for the lost-acknowledgement window: an
+  insert that fails locally while the server already stored the row under the
+  idempotency key is adopted on retry (`remoteId` set, mapping clean, queue
+  drained, exactly one remote row).
+- Total suite: 88/88 passing, `flutter analyze --fatal-infos` clean.
+
 ## 3.2.0
 
 - **Keyset pagination now uses one shared change key: `max(updated_at,

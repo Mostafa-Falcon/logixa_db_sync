@@ -224,6 +224,31 @@ process restart; `controller.processQueue()` drains due entries and a timer
 schedules the next retry automatically. Use `controller.clearQueue()` to drop
 all queued operations.
 
+### Idempotency is enforced by the server, not by the queue
+
+A queued operation keeps the same `idempotencyKey` across retries, but that
+alone does **not** prevent a duplicate business operation. If the server
+commits an insert and the connection drops before the client receives the
+acknowledgement, the client cannot tell "not executed" from "executed but
+unconfirmed" and will retry with the same key.
+
+The safety guarantee therefore has to live on the server. For every table that
+creates financial or inventory records:
+
+1. Give the table a unique constraint on the idempotency column (for example
+   `CREATE UNIQUE INDEX ... ON invoices (idempotency_key)`), or make the key
+   the row's `id`.
+2. Perform the write in an RPC / transaction that inserts the row and its
+   side effects atomically.
+3. Return the previously stored result when the same key arrives again
+   (`ON CONFLICT (idempotency_key) DO NOTHING` followed by a select), so a
+   retry is a no-op instead of a second invoice.
+
+Without that constraint the retry queue only guarantees delivery, not
+exactly-once execution. This is why invoices, ledger entries and balances
+should go through server-side commands rather than generic row sync: a
+`lastWriteWins` merge on a balance is not a valid accounting rule.
+
 ## Encryption and custom storage
 
 Sync metadata defaults to persistent SQLite `_sync_meta` storage. Provide a
