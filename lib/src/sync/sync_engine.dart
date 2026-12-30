@@ -451,6 +451,19 @@ class SyncEngine {
   }) async {
     final mapping = await localDb.getSyncRecordByRemoteId(table, remoteId);
     if (mapping == null) return false;
+
+    // A delete event can be replayed after a process restart, when the
+    // in-memory realtime memory is gone. The persisted mapping still carries
+    // the last remote version this device saw: never let an older delete event
+    // remove a newer row. This guard is intentionally before localDirty so the
+    // same rule protects clean rows and conflict resolution alike.
+    final knownRemoteUpdatedAt = mapping.remoteUpdatedAt;
+    if (eventTime != null &&
+        knownRemoteUpdatedAt != null &&
+        eventTime.isBefore(knownRemoteUpdatedAt)) {
+      return true;
+    }
+
     final localRow = await localDb.getById(
       table,
       mapping.localId,

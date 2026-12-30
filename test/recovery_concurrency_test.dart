@@ -310,6 +310,61 @@ void main() {
   });
 
   group('Restart after upload, before the echo is consumed', () {
+    test('a delayed delete event after restart never removes a newer '
+        're-created record', () async {
+      final local = _DurableLocalDb();
+      await local.open();
+      await _createTasksTable(local);
+      final remote = FakeRemoteDatabase();
+      final first = await _engine(local, remote);
+
+      await local.insert('tasks', const {'id': 'late-del-1', 'title': 'v1'});
+      await first.syncAll();
+
+      final tDelete = DateTime.now().toUtc();
+      final tRecreate = tDelete.add(const Duration(seconds: 5));
+      remote
+        ..deleteRemote('tasks', 'late-del-1')
+        ..putRemote('tasks', {
+          'id': 'late-del-1',
+          'title': 're-created on server',
+        }, timestampMs: tRecreate.millisecondsSinceEpoch);
+
+      // The pull brings the re-created version, so the persisted mapping now
+      // knows that the remote record is newer than the delayed delete event.
+      await first.pullTable('tasks');
+      expect(
+        (await local.getById('tasks', 'late-del-1'))!['title'],
+        're-created on server',
+      );
+
+      // Simulate a process restart: only durable local state survives and the
+      // in-memory realtime guards are gone.
+      final snapshot = await local.exportJson();
+      await first.dispose();
+      await local.restore(snapshot);
+      final second = await _engine(local, remote);
+      addTearDown(() async {
+        await second.dispose();
+        await remote.dispose();
+        await local.close();
+      });
+
+      await second.applyRemoteChange(
+        RemoteChange(
+          tableName: 'tasks',
+          type: RemoteChangeType.delete,
+          recordId: 'late-del-1',
+          timestamp: tDelete,
+        ),
+      );
+
+      final row = await local.getById('tasks', 'late-del-1');
+      expect(row, isNotNull);
+      expect(row!['title'], 're-created on server');
+      expect(await local.getSyncRecord('tasks', 'late-del-1'), isNotNull);
+    });
+
     test('the persisted upload watermark recognises the echo after a restart '
         'even though the server clock is ahead', () async {
       final local = _DurableLocalDb();
@@ -418,10 +473,9 @@ void main() {
       // equals the local row, the mapping still points at the v1 upload.
       final remoteId = remote.tables['tasks']!.keys.first;
       remote.tables['tasks']![remoteId]!['title'] = 'v2';
-      remote.tables['tasks']![remoteId]!['updated_at'] =
-          DateTime.now()
-              .add(_SkewedGatedRemote.aheadBy)
-              .millisecondsSinceEpoch;
+      remote.tables['tasks']![remoteId]!['updated_at'] = DateTime.now()
+          .add(_SkewedGatedRemote.aheadBy)
+          .millisecondsSinceEpoch;
 
       await first.dispose();
       await local.close();
