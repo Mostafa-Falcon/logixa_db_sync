@@ -263,15 +263,14 @@ void main() {
           // must not trust the missing columns as evidence that every
           // uploaded column still matches. The write is stamped after our
           // upload, so it is a genuine remote change and must be applied.
-          remote.putRemote('tasks', {
-            'id': 'p1',
-            'title': 'mine',
-            'done': 1,
-            'updated_at': DateTime.now()
+          remote.putRemote(
+            'tasks',
+            {'id': 'p1', 'title': 'mine', 'done': 1},
+            timestampMs: DateTime.now()
                 .toUtc()
                 .add(const Duration(minutes: 5, seconds: 1))
                 .millisecondsSinceEpoch,
-          });
+          );
           // Deliberately make the incoming row a partial projection by
           // stripping the non-projection columns from the remote table.
           remote.tables['tasks']!['p1']!.removeWhere(

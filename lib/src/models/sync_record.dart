@@ -13,6 +13,7 @@ class SyncRecord {
     this.lastError,
     this.localRevision = 0,
     this.uploadedAt,
+    this.uploadedRevision = 0,
   });
 
   /// Name of the table owning the record.
@@ -67,6 +68,16 @@ class SyncRecord {
   /// says what this device last sent. Migrated mappings have `null`.
   final DateTime? uploadedAt;
 
+  /// Local revision ([localRevision]) of the row at the instant its last
+  /// upload was acknowledged on this device.
+  ///
+  /// Persisted next to the mapping so the in-flight edit guard survives a
+  /// restart: a row whose [localRevision] is higher than
+  /// [uploadedRevision] was written again after it was uploaded, even when
+  /// both writes share the same millisecond or the wall clock moved back.
+  /// `0` means "not tracked" (mapping written before the column existed).
+  final int uploadedRevision;
+
   /// Whether this record still needs to be uploaded.
   bool get needsSync => isDirty || isDeleted || remoteId == null;
 
@@ -83,6 +94,7 @@ class SyncRecord {
     DateTime? createdAt,
     int? localRevision,
     DateTime? uploadedAt,
+    int? uploadedRevision,
   }) {
     return SyncRecord(
       tableName: tableName ?? this.tableName,
@@ -96,6 +108,7 @@ class SyncRecord {
       createdAt: createdAt ?? this.createdAt,
       localRevision: localRevision ?? this.localRevision,
       uploadedAt: uploadedAt ?? this.uploadedAt,
+      uploadedRevision: uploadedRevision ?? this.uploadedRevision,
     );
   }
 
@@ -124,5 +137,6 @@ class SyncRecord {
   String toString() =>
       'SyncRecord(table: $tableName, localId: $localId, '
       'remoteId: $remoteId, isDirty: $isDirty, isDeleted: $isDeleted, '
-      'localRevision: $localRevision, uploadedAt: $uploadedAt)';
+      'localRevision: $localRevision, uploadedAt: $uploadedAt, '
+      'uploadedRevision: $uploadedRevision)';
 }

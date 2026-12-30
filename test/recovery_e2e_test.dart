@@ -31,6 +31,7 @@ class _DurableMemoryLocalDb extends MemoryLocalDatabase {
       'created_at': record.createdAt.millisecondsSinceEpoch,
       'local_revision': record.localRevision,
       'uploaded_at': record.uploadedAt?.millisecondsSinceEpoch,
+      'uploaded_revision': record.uploadedRevision,
     };
     await super.saveSyncRecord(record);
   }
@@ -54,6 +55,7 @@ class _DurableMemoryLocalDb extends MemoryLocalDatabase {
   }
 
   SyncRecord _decodeRecord(Map<String, dynamic> m) => SyncRecord(
+    uploadedRevision: m['uploaded_revision'] as int? ?? 0,
     tableName: m['table_name'] as String,
     localId: m['local_id'] as String,
     remoteId: m['remote_id'] as String?,

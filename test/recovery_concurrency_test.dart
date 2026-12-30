@@ -100,6 +100,7 @@ class _DurableLocalDb extends MemoryLocalDatabase {
       'created_at': record.createdAt.millisecondsSinceEpoch,
       'local_revision': record.localRevision,
       'uploaded_at': record.uploadedAt?.millisecondsSinceEpoch,
+      'uploaded_revision': record.uploadedRevision,
     };
     await super.saveSyncRecord(record);
   }
@@ -137,6 +138,7 @@ class _DurableLocalDb extends MemoryLocalDatabase {
     lastError: m['last_error'] as String?,
     createdAt: DateTime.fromMillisecondsSinceEpoch(m['created_at'] as int),
     localRevision: m['local_revision'] as int? ?? 0,
+    uploadedRevision: m['uploaded_revision'] as int? ?? 0,
     uploadedAt: m['uploaded_at'] == null
         ? null
         : DateTime.fromMillisecondsSinceEpoch(m['uploaded_at'] as int),
@@ -348,6 +350,108 @@ void main() {
       expect(remote.tables['tasks']!['rs-1']!['title'], 'v3');
       expect((await local.getSyncRecord('tasks', 'rs-1'))!.isDirty, isFalse);
     });
+
+    test('a local edit uploaded right before a crash stays dirty when its '
+        'echo is pulled after the restart, and is pushed again', () async {
+      sqfliteFfiInit();
+      final dir = Directory.systemTemp.createTempSync('logixa_restart_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final path = p.join(dir.path, 'local.db');
+
+      Future<SQLiteLocalDatabase> open() async {
+        final db = SQLiteLocalDatabase(
+          databaseName: 'restart_echo',
+          databaseFactory: databaseFactoryFfi,
+          databasePath: path,
+          schemaVersion: 2,
+        );
+        await db.open();
+        await db.createTable('tasks', const ['title TEXT', 'done INTEGER']);
+        return db;
+      }
+
+      final config = SyncConfig.forTables(
+        const ['tasks'],
+        realtimeEnabled: false,
+        tableConfigs: {
+          'tasks': const TableSyncConfig(
+            conflictResolution: ConflictResolution.clientWins,
+          ),
+        },
+      );
+
+      Future<SyncEngine> engineFor(
+        LocalDatabase local,
+        RemoteDatabase remote,
+      ) async {
+        final engine = SyncEngine(
+          config: config,
+          localDb: local,
+          remoteDb: remote,
+          changeTracker: ChangeTracker(local),
+          conflictResolver: DefaultConflictResolver(
+            defaultStrategy: config.defaultConflictResolution,
+          ),
+          queue: SyncQueue(local),
+        );
+        await engine.initialize();
+        return engine;
+      }
+
+      final local = await open();
+      final remote = _SkewedGatedRemote();
+      final first = await engineFor(local, remote);
+
+      // v1 is uploaded and acknowledged: the persisted watermark is
+      // uploadedRevision = 1.
+      await local.insert('tasks', const {'id': 'sk-2', 'title': 'v1'});
+      await first.syncAll();
+      final uploaded = await local.getSyncRecord('tasks', 'sk-2');
+      expect(uploaded!.uploadedRevision, 1);
+      expect(uploaded.localRevision, 1);
+
+      // Offline edit v2: dirty, localRevision = 2.
+      await local.update('tasks', 'sk-2', const {'title': 'v2'});
+
+      // The v2 upload reached the server (stamped +5 min) but the process
+      // died before the engine persisted the new watermark: the server row
+      // equals the local row, the mapping still points at the v1 upload.
+      final remoteId = remote.tables['tasks']!.keys.first;
+      remote.tables['tasks']![remoteId]!['title'] = 'v2';
+      remote.tables['tasks']![remoteId]!['updated_at'] =
+          DateTime.now()
+              .add(_SkewedGatedRemote.aheadBy)
+              .millisecondsSinceEpoch;
+
+      await first.dispose();
+      await local.close();
+
+      // New process: only what is on disk survives.
+      final local2 = await open();
+      final second = await engineFor(local2, remote);
+      addTearDown(() async {
+        await second.dispose();
+        await local2.close();
+        await remote.dispose();
+      });
+
+      final pull = await second.pullTable('tasks');
+      expect(pull.conflictsResolved, 1);
+      final afterPull = await local2.getSyncRecord('tasks', 'sk-2');
+      // The in-flight edit guard must survive the restart: the local
+      // revision is still higher than the uploaded one, so the mapping stays
+      // dirty instead of trusting the server copy as the uploaded version.
+      expect(afterPull!.isDirty, isTrue);
+      expect(afterPull.localRevision, 2);
+      expect(afterPull.uploadedRevision, 1);
+
+      // The next push re-sends the edit and only then marks the row clean.
+      await second.pushTable('tasks');
+      expect(remote.tables['tasks']![remoteId]!['title'], 'v2');
+      final afterPush = await local2.getSyncRecord('tasks', 'sk-2');
+      expect(afterPush!.isDirty, isFalse);
+      expect(afterPush.uploadedRevision, 2);
+    });
   });
 
   group('Duplicate realtime events', () {
@@ -464,6 +568,7 @@ void main() {
 
         await local.insert('tasks', const {'id': 'rt-3', 'title': 'Alive'});
         await engine.syncAll();
+        remote.deleteRemote('tasks', 'rt-3');
         final delete = RemoteChange(
           tableName: 'tasks',
           type: RemoteChangeType.delete,
@@ -484,6 +589,63 @@ void main() {
         expect(remote.tables['tasks']!.containsKey('rt-3'), isFalse);
       },
     );
+
+    test('out-of-order / missed realtime events never advance the pull cursor '
+        'past earlier changes', () async {
+      final local = MemoryLocalDatabase();
+      await local.open();
+      await _createTasksTable(local);
+      final remote = FakeRemoteDatabase();
+      final engine = await _engine(local, remote);
+      addTearDown(() async {
+        await engine.dispose();
+        await remote.dispose();
+        await local.close();
+      });
+
+      final t0 = DateTime.now().toUtc();
+      final tB = t0.add(const Duration(minutes: 5));
+      final tA = t0.add(const Duration(minutes: 10));
+
+      remote.putRemote('tasks', {
+        'id': 'base-0',
+        'title': 'baseline',
+      }, timestampMs: t0.millisecondsSinceEpoch);
+      await engine.syncAll();
+      expect(await local.getById('tasks', 'base-0'), isNotNull);
+
+      // Two remote edits happen while realtime only delivers the newer one (A@+10m)
+      // and misses the earlier one (B@+5m).
+      remote
+        ..putRemote('tasks', {
+          'id': 'missed-b',
+          'title': 'from-10:05',
+        }, timestampMs: tB.millisecondsSinceEpoch)
+        ..putRemote('tasks', {
+          'id': 'newer-a',
+          'title': 'from-10:10',
+        }, timestampMs: tA.millisecondsSinceEpoch);
+
+      await engine.applyRemoteChange(
+        RemoteChange(
+          tableName: 'tasks',
+          type: RemoteChangeType.insert,
+          recordId: 'newer-a',
+          timestamp: tA,
+        ),
+      );
+      expect((await local.getById('tasks', 'newer-a'))!['title'], 'from-10:10');
+      expect(await local.getById('tasks', 'missed-b'), isNull);
+
+      // Reconnect / periodic pull must still fetch missed-b (10:05) because
+      // realtime never moved the pull cursor ahead to 10:10.
+      await engine.pullTable('tasks');
+      expect(
+        (await local.getById('tasks', 'missed-b'))!['title'],
+        'from-10:05',
+      );
+      expect((await local.getById('tasks', 'newer-a'))!['title'], 'from-10:10');
+    });
   });
 
   group('Delete versus update races', () {
@@ -572,15 +734,18 @@ void main() {
 
       await local.insert('tasks', const {'id': 'du-3', 'title': 'v1'});
       await engine.syncAll();
-      await local.update('tasks', 'du-3', const {'title': 'mine'});
+      // Server deleted the row earlier; the user's offline edit is newer than
+      // the delete, and the stale realtime delete arrives while the row is dirty.
+      final deletedAt = DateTime.now().subtract(const Duration(seconds: 5));
       remote.deleteRemote('tasks', 'du-3');
+      await local.update('tasks', 'du-3', const {'title': 'mine'});
 
       await engine.applyRemoteChange(
         RemoteChange(
           tableName: 'tasks',
           type: RemoteChangeType.delete,
           recordId: 'du-3',
-          timestamp: DateTime.now(),
+          timestamp: deletedAt,
         ),
       );
       // The realtime delete did not silently destroy the unsynced edit.
@@ -879,7 +1044,7 @@ void main() {
                 deleted_at INTEGER
               )
             ''');
-            final old = DateTime.utc(2026, 1, 1).millisecondsSinceEpoch;
+            final old = DateTime.utc(2026).millisecondsSinceEpoch;
             // A row that was already synced by the old release (remote id).
             final batch = db.batch()
               ..insert('tasks', {
@@ -930,11 +1095,18 @@ void main() {
         }
       });
 
-      // Both missing columns were added with safe defaults; the old data
+      // Missing columns were added with safe defaults; the old data
       // survived the migration.
       final columns = await db.query('PRAGMA table_info(_sync_records)');
       final names = columns.map((c) => c['name']).toSet();
-      expect(names, containsAll(<String>['local_revision', 'uploaded_at']));
+      expect(
+        names,
+        containsAll(<String>[
+          'local_revision',
+          'uploaded_at',
+          'uploaded_revision',
+        ]),
+      );
       final migrated = (await db.getSyncRecord('tasks', 'old-row'))!;
       expect(migrated.localRevision, 0);
       expect(migrated.uploadedAt, isNull);
