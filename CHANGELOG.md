@@ -1,5 +1,45 @@
 # Changelog
 
+## 3.6.1
+
+- **Upload echo detection: a server clock can no longer discard a local
+  edit.** A pull that reads back a row this client just uploaded can carry a
+  server-stamped `updated_at` later than the device's clock (clock skew, or a
+  server-side `now()` trigger). Conflict detection then saw the echo as a
+  newer remote write and resolved it as `serverWins`, overwriting a local
+  edit (including an edit made in the same millisecond as the upload) that
+  the server had never seen. `SyncEngine` now records the payload it sent per
+  row and recognises an echo when every uploaded column still matches on the
+  server, with a 10-second clock-skew tolerance on `updated_at`/`deleted_at`.
+  A real change to any other column, or a remote timestamp outside the
+  tolerance window, still resolves as a genuine remote write. The payload
+  comparison ignores keys the remote row does not carry, so realtime payloads
+  narrowed by RLS projections still match.
+- **Persisted upload watermark (`SyncRecord.uploadedAt`).** The upload time is
+  stored on the mapping so an echo is still recognised after a restart
+  between the upload and the next pull. Conflict detection treats the echo of
+  our own upload as `clientWins` when `remoteUpdatedAt` equals the watermark
+  (and, for a local edit made after the upload, when the row's `updated_at`
+  is newer than the watermark). `SyncRecord.clearUploadedAt()` drops the
+  watermark when a conflict resolution or a server-side replacement changes
+  which row version the server holds.
+- **`lastWriteWins` ordering for concurrent edits.** A local edit that landed
+  after this client's upload of the same row (while the request was in
+  flight, or after the ack) is treated as newer than the remote row even when
+  the server clock is ahead, and an echo of our own upload never wins.
+- **Conflict `localUpdatedAt` fallback.** When the local row is gone, the
+  conflict now reports the mapping's `localUpdatedAt` instead of `null`, and
+  the local data's own `updated_at` is preferred over the last applied remote
+  timestamp so a queued local write is compared against when the edit
+  actually happened.
+- **Tests.** `test/echo_detection_test.dart` covers an echo stamped 5 minutes
+  ahead of the device clock, a same-millisecond local edit surviving the
+  echo, a genuine remote change to another column still winning, and the
+  watermark being dropped after a conflict resolution. The existing
+  `recovery_e2e_test.dart` and `server_idempotency_test.dart` cover lost
+  acks, edits during an in-flight upload, queued deletes, and idempotent
+  re-uploads.
+
 ## 3.6.0
 
 - **Offline queues are now truly concurrency-safe (P0).** `CommandQueue` and

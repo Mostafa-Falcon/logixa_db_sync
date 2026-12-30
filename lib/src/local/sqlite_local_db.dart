@@ -117,6 +117,7 @@ class SQLiteLocalDatabase
         last_error TEXT,
         created_at INTEGER NOT NULL,
         local_revision INTEGER NOT NULL DEFAULT 0,
+        uploaded_at INTEGER,
         PRIMARY KEY (table_name, local_id)
       )
     ''');
@@ -129,6 +130,9 @@ class SQLiteLocalDatabase
       'local_revision',
       'INTEGER NOT NULL DEFAULT 0',
     );
+    // Same treatment for the upload watermark added with upload-echo
+    // detection: older rows simply have no watermark (null).
+    await _ensureColumn(db, _syncRecordsTable, 'uploaded_at', 'INTEGER');
     await db.execute('''
       CREATE INDEX IF NOT EXISTS idx_sync_records_remote
       ON $_syncRecordsTable(table_name, remote_id)
@@ -732,6 +736,7 @@ class SQLiteLocalDatabase
     'last_error': record.lastError,
     'created_at': record.createdAt.millisecondsSinceEpoch,
     'local_revision': record.localRevision,
+    'uploaded_at': record.uploadedAt?.millisecondsSinceEpoch,
   };
 
   SyncRecord _mapToSyncRecord(Map<String, dynamic> row) => SyncRecord(
@@ -749,6 +754,9 @@ class SQLiteLocalDatabase
     lastError: row['last_error'] as String?,
     createdAt: DateTime.fromMillisecondsSinceEpoch(row['created_at'] as int),
     localRevision: (row['local_revision'] as int?) ?? 0,
+    uploadedAt: row['uploaded_at'] == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(row['uploaded_at'] as int),
   );
 
   SyncOperation _mapToOperation(Map<String, dynamic> row) => SyncOperation(

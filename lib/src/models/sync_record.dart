@@ -12,6 +12,7 @@ class SyncRecord {
     this.isDirty = false,
     this.lastError,
     this.localRevision = 0,
+    this.uploadedAt,
   });
 
   /// Name of the table owning the record.
@@ -55,6 +56,17 @@ class SyncRecord {
   /// `0` means "not tracked" (a mapping written before the column existed).
   final int localRevision;
 
+  /// Timestamp of the last upload this client performed for the row.
+  ///
+  /// Compared with the server copy: a remote row whose `updated_at` equals
+  /// [uploadedAt] is the echo of this client's own upload (servers either
+  /// keep the `updated_at` that was uploaded, as Postgres does when the
+  /// column is part of the payload, or overwrite it with their own clock,
+  /// which then differs). [localUpdatedAt] cannot serve this purpose: it
+  /// moves to the server clock when a remote row is applied, so it no longer
+  /// says what this device last sent. Migrated mappings have `null`.
+  final DateTime? uploadedAt;
+
   /// Whether this record still needs to be uploaded.
   bool get needsSync => isDirty || isDeleted || remoteId == null;
 
@@ -70,6 +82,7 @@ class SyncRecord {
     String? lastError,
     DateTime? createdAt,
     int? localRevision,
+    DateTime? uploadedAt,
   }) {
     return SyncRecord(
       tableName: tableName ?? this.tableName,
@@ -82,6 +95,28 @@ class SyncRecord {
       lastError: lastError ?? this.lastError,
       createdAt: createdAt ?? this.createdAt,
       localRevision: localRevision ?? this.localRevision,
+      uploadedAt: uploadedAt ?? this.uploadedAt,
+    );
+  }
+
+  /// Returns a copy with the upload watermark cleared.
+  ///
+  /// [copyWith] cannot null a field (`uploadedAt ?? this.uploadedAt`), so
+  /// clearing the watermark has its own explicit method: a conflict
+  /// resolution or a server-side replacement makes the old watermark
+  /// describe a version that is no longer on the server.
+  SyncRecord clearUploadedAt() {
+    return SyncRecord(
+      tableName: tableName,
+      localId: localId,
+      remoteId: remoteId,
+      localUpdatedAt: localUpdatedAt,
+      remoteUpdatedAt: remoteUpdatedAt,
+      isDeleted: isDeleted,
+      isDirty: isDirty,
+      lastError: lastError,
+      createdAt: createdAt,
+      localRevision: localRevision,
     );
   }
 
@@ -89,5 +124,5 @@ class SyncRecord {
   String toString() =>
       'SyncRecord(table: $tableName, localId: $localId, '
       'remoteId: $remoteId, isDirty: $isDirty, isDeleted: $isDeleted, '
-      'localRevision: $localRevision)';
+      'localRevision: $localRevision, uploadedAt: $uploadedAt)';
 }
