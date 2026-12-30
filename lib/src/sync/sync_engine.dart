@@ -228,7 +228,12 @@ class SyncEngine {
     if (!_shouldPull(tableName) || _disposed) return result;
     _cancelRequested = false;
     await _pullTable(tableName, result);
-    await _persistCursor(tableName);
+    // A single-table pull is a pass of its own: persist the new cursor (only
+    // when the pull ran to completion) and reflect the outcome on the engine
+    // status so a caller reading `engine.status` (or the controller status)
+    // after `pullTable` does not see a stale value from an earlier pass.
+    await _persistCursorIfComplete(tableName);
+    _setStatus(_resultStatus(result, hadErrors: false));
     return result;
   });
 
@@ -240,8 +245,16 @@ class SyncEngine {
     _cancelRequested = false;
     await _pushTable(tableName, result);
     await _processQueueInternal(tableName: tableName);
+    _setStatus(_resultStatus(result, hadErrors: false));
     return result;
   });
+
+  /// Maps a single-table result to a status: any error recorded on the table
+  /// (thrown or per-row) means the pass failed.
+  SyncStatus _resultStatus(SyncTableResult result, {required bool hadErrors}) {
+    if (hadErrors || result.hasErrors) return SyncStatus.error;
+    return _cancelRequested ? SyncStatus.idle : SyncStatus.success;
+  }
 
   /// Applies a single realtime change using the same conflict rules as a pull.
   Future<void> applyRemoteChange(RemoteChange change) => _serialized(() async {
@@ -698,6 +711,13 @@ class SyncEngine {
 
   Future<Map<String, SyncTableResult>> _runSyncPass(List<String> tables) async {
     _activeSyncCount++;
+    _emit(
+      SyncEvent(
+        type: SyncEventType.syncStarted,
+        message: 'Synchronization started',
+        timestamp: DateTime.now(),
+      ),
+    );
     try {
       return await lxTraceAsync(
         'LxDBSync.pass',
@@ -737,7 +757,7 @@ class SyncEngine {
           await lxTraceAsync('LxDBSync.table', () async {
             if (_shouldPull(table)) {
               await _pullTable(table, result);
-              await _persistCursor(table);
+              await _persistCursorIfComplete(table);
             }
             if (!_cancelRequested && _shouldPush(table)) {
               await _pushTable(table, result);
@@ -924,6 +944,18 @@ class SyncEngine {
         );
       }
     }
+  }
+
+  /// Persists the in-memory cursor for [table] unless the pass was cancelled
+  /// or the engine was disposed.
+  ///
+  /// A cancelled pull can stop after a page whose rows were only partially
+  /// applied; advancing the persisted cursor at that point would resume after
+  /// a row that never reached the local database. The in-memory position is
+  /// kept so a later pass that completes the pull continues from it.
+  Future<void> _persistCursorIfComplete(String table) async {
+    if (_cancelRequested || _disposed) return;
+    await _persistCursor(table);
   }
 
   Future<void> _applyRemoteRow(
@@ -1910,9 +1942,15 @@ class SyncEngine {
       code == SyncErrorCode.schema;
 
   Duration _backoff(int attempt) {
-    final ms =
-        config.retryBaseDelay.inMilliseconds * pow(2, attempt - 1).toInt();
-    final capped = min(ms, config.retryMaxDelay.inMilliseconds);
+    // Attempt 0 is treated like attempt 1: a negative exponent used to truncate
+    // `pow(2, -1)` to 0 and schedule an immediate, zero-delay retry storm.
+    final exponent = attempt < 1 ? 0 : attempt - 1;
+    final baseMs = config.retryBaseDelay.inMilliseconds;
+    // Clamp the exponent before computing the power: a long-lived queue can
+    // reach high retry counts and `pow` would overflow the int arithmetic.
+    final rawMs = baseMs * pow(2, exponent.clamp(0, 30)).toInt();
+    final maxMs = config.retryMaxDelay.inMilliseconds;
+    final capped = min(rawMs, maxMs);
     final jitter = _jitter.nextInt((capped * 0.2).clamp(1, 100000).toInt());
     return Duration(milliseconds: capped + jitter);
   }

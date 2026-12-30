@@ -220,6 +220,59 @@ void main() {
         throwsArgumentError,
       );
     });
+
+    test('rejects invalid retry delays, auto-sync interval and throttle', () {
+      expect(
+        () => SyncConfig(
+          tables: const {'tasks'},
+          retryBaseDelay: const Duration(seconds: -1),
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => SyncConfig(
+          tables: const {'tasks'},
+          retryMaxDelay: const Duration(seconds: -1),
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => SyncConfig(
+          tables: const {'tasks'},
+          retryBaseDelay: const Duration(seconds: 30),
+          retryMaxDelay: const Duration(seconds: 1),
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => SyncConfig(
+          tables: const {'tasks'},
+          autoSyncInterval: Duration.zero,
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => SyncConfig(
+          tables: const {'tasks'},
+          realtimeThrottle: const Duration(milliseconds: -1),
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('accepts zero retry delays and equal caps', () {
+      final zeroBase = SyncConfig(
+        tables: const {'tasks'},
+        retryBaseDelay: Duration.zero,
+      );
+      expect(zeroBase.retryBaseDelay, Duration.zero);
+      final equal = SyncConfig(
+        tables: const {'tasks'},
+        retryBaseDelay: const Duration(seconds: 5),
+        retryMaxDelay: const Duration(seconds: 5),
+      );
+      expect(equal.retryMaxDelay, equal.retryBaseDelay);
+    });
   });
 
   group('SyncOperation clearNotBefore', () {

@@ -4,6 +4,12 @@ import 'package:logixa_db_sync/src/adapters/storage_adapter.dart';
 import 'package:logixa_db_sync/src/models/sync_command.dart';
 
 /// Durable FIFO queue for offline RPCs and atomic business commands.
+///
+/// Every mutation is persistence-first: the in-memory list is only updated
+/// after the storage write succeeded, so a failed disk write never leaves the
+/// running session ahead of what the next launch will load. Mutations are
+/// also serialized end to end, so concurrent callers can never build a
+/// snapshot from stale state and overwrite each other's change.
 class CommandQueue {
   /// Creates a command queue persisted via [storage]. Call [load] on startup.
   CommandQueue(
@@ -18,6 +24,7 @@ class CommandQueue {
   final String storageKey;
 
   final List<SyncCommand> _commands = [];
+  Future<void> _mutations = Future<void>.value();
 
   /// Number of pending commands.
   int get length => _commands.length;
@@ -32,50 +39,92 @@ class CommandQueue {
   List<SyncCommand> get pendingCommands => List.unmodifiable(_commands);
 
   /// Loads persisted commands from [storage].
-  Future<void> load() async {
+  ///
+  /// Corrupt or unreadable data is treated as an empty queue instead of
+  /// crashing startup: a single truncated record must not make the whole app
+  /// unable to boot. Entries missing their identity fields are skipped and
+  /// the remaining commands are re-saved so the damage is not carried forward.
+  Future<void> load() => _serialized(_load);
+
+  Future<void> _load() async {
     final raw = await storage.loadString(storageKey);
     _commands.clear();
     if (raw == null || raw.isEmpty) return;
-    final decoded = jsonDecode(raw);
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } on FormatException {
+      return;
+    }
     if (decoded is! List) return;
+    var dropped = 0;
     for (final entry in decoded) {
-      if (entry is Map) {
-        _commands.add(SyncCommand.fromJson(Map<String, dynamic>.from(entry)));
+      if (entry is! Map) {
+        dropped++;
+        continue;
       }
+      final command = _tryParse(entry);
+      if (command == null) {
+        dropped++;
+        continue;
+      }
+      _commands.add(command);
     }
     _commands.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    if (dropped > 0) {
+      // Persist the cleaned list so the skipped entries do not reappear on
+      // the next launch. A failure here is not fatal: memory is already clean.
+      try {
+        await _writeSnapshot(_commands);
+      } on Object {
+        // Storage is read-only or failing; the in-memory queue stays usable.
+      }
+    }
   }
 
   /// Adds or replaces [command] and persists the queue.
-  Future<void> enqueue(SyncCommand command) async {
-    final index = _commands.indexWhere((c) => c.id == command.id);
+  ///
+  /// The queue is written to [storage] first; if the write throws, the
+  /// in-memory list is left untouched and the returned future completes with
+  /// the same error.
+  Future<void> enqueue(SyncCommand command) => _serialized(() async {
+    final next = List<SyncCommand>.of(_commands);
+    final index = next.indexWhere((c) => c.id == command.id);
     if (index == -1) {
-      _commands.add(command);
+      next.add(command);
     } else {
-      _commands[index] = command;
+      next[index] = command;
     }
-    await _persist();
-  }
+    next.sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    await _writeSnapshot(next);
+    _replace(next);
+  });
 
   /// Updates an existing command by [id] and persists the queue.
-  Future<void> update(String id, SyncCommand updated) async {
+  Future<void> update(String id, SyncCommand updated) => _serialized(() async {
     final index = _commands.indexWhere((c) => c.id == id);
     if (index == -1) return;
-    _commands[index] = updated;
-    await _persist();
-  }
+    final next = List<SyncCommand>.of(_commands)..[index] = updated;
+    await _writeSnapshot(next);
+    _replace(next);
+  });
 
   /// Removes a command by [id] and persists the queue.
-  Future<void> remove(String id) async {
-    _commands.removeWhere((c) => c.id == id);
-    await _persist();
-  }
+  Future<void> remove(String id) => _serialized(() async {
+    if (!_commands.any((c) => c.id == id)) return;
+    final next = _commands.where((c) => c.id != id).toList();
+    await _writeSnapshot(next);
+    _replace(next);
+  });
 
   /// Clears all queued commands from memory and storage.
-  Future<void> clear() async {
-    _commands.clear();
+  ///
+  /// Storage is cleared first, so a failed removal leaves memory matching
+  /// what is still persisted.
+  Future<void> clear() => _serialized(() async {
     await storage.remove(storageKey);
-  }
+    _commands.clear();
+  });
 
   /// Earliest scheduled retry timestamp among deferred commands, if any.
   DateTime? get nextRetryAt {
@@ -89,8 +138,44 @@ class CommandQueue {
     return earliest;
   }
 
-  Future<void> _persist() => storage.saveString(
-    storageKey,
-    jsonEncode(_commands.map((c) => c.toJson()).toList()),
-  );
+  /// Runs [action] after every previously started mutation settled.
+  ///
+  /// A failed mutation does not block the mutations queued behind it; each
+  /// caller still receives its own error.
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final result = _mutations.catchError((Object _) {}).then((_) => action());
+    _mutations = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  /// Serializes [commands] and writes them to [storage].
+  ///
+  /// Callers hold the mutation lock, so this is only awaited with the latest
+  /// in-memory snapshot at the moment the previous write finished.
+  Future<void> _writeSnapshot(List<SyncCommand> commands) {
+    final encoded = jsonEncode(commands.map((c) => c.toJson()).toList());
+    return storage.saveString(storageKey, encoded);
+  }
+
+  void _replace(List<SyncCommand> next) {
+    _commands
+      ..clear()
+      ..addAll(next);
+  }
+
+  /// Parses one stored command, returning `null` when it is malformed.
+  SyncCommand? _tryParse(Map<Object?, Object?> entry) {
+    try {
+      final map = Map<String, dynamic>.from(entry);
+      final id = map['id'];
+      final commandName = map['commandName'];
+      final createdAt = map['createdAt'];
+      if (id == null || id.toString().isEmpty) return null;
+      if (commandName == null || commandName.toString().isEmpty) return null;
+      if (createdAt is! num) return null;
+      return SyncCommand.fromJson(map);
+    } on Object {
+      return null;
+    }
+  }
 }

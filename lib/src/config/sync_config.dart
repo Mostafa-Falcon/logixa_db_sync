@@ -26,6 +26,15 @@ int _validateBatchSize(int value, String name) {
   return value;
 }
 
+/// Validates a non-negative [Duration] setting (zero is allowed and means
+/// "no delay": an immediate retry).
+Duration _validateNonNegative(Duration value, String name) {
+  if (value < Duration.zero) {
+    throw ArgumentError.value(value, name, 'Must not be negative.');
+  }
+  return value;
+}
+
 /// Per-table synchronization overrides.
 class TableSyncConfig {
   /// Creates per-table settings; omitted fields inherit from [SyncConfig].
@@ -79,8 +88,11 @@ class SyncConfig {
   /// Creates a sync configuration with explicit control over every feature.
   ///
   /// Throws an [ArgumentError] when [batchSize] is not greater than zero, when
-  /// [maxRetries] is negative, when [syncTimeout] is not positive, or when any
-  /// [tableConfigs] entry carries a non-positive `batchSize` override.
+  /// [maxRetries] is negative, when [syncTimeout] or [autoSyncInterval] is not
+  /// positive, when [retryBaseDelay], [retryMaxDelay] or [realtimeThrottle] is
+  /// negative, when [retryMaxDelay] is smaller than [retryBaseDelay] (the cap
+  /// would silently flatten every backoff step), or when any [tableConfigs]
+  /// entry carries a non-positive `batchSize` override.
   SyncConfig({
     required this.tables,
     this.tableConfigs = const {},
@@ -111,6 +123,23 @@ class SyncConfig {
         syncTimeout,
         'syncTimeout',
         'Must be greater than zero.',
+      );
+    }
+    if (autoSyncInterval <= Duration.zero) {
+      throw ArgumentError.value(
+        autoSyncInterval,
+        'autoSyncInterval',
+        'Must be greater than zero.',
+      );
+    }
+    _validateNonNegative(retryBaseDelay, 'retryBaseDelay');
+    _validateNonNegative(retryMaxDelay, 'retryMaxDelay');
+    _validateNonNegative(realtimeThrottle, 'realtimeThrottle');
+    if (retryMaxDelay < retryBaseDelay) {
+      throw ArgumentError.value(
+        retryMaxDelay,
+        'retryMaxDelay',
+        'Must not be smaller than retryBaseDelay.',
       );
     }
     for (final entry in tableConfigs.entries) {

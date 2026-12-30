@@ -42,7 +42,7 @@ Changes.
 
 ```yaml
 dependencies:
-  logixa_db_sync: ^3.5.0
+  logixa_db_sync: ^3.6.0
   supabase_flutter: ^2.0.0
 ```
 
@@ -460,6 +460,59 @@ Run the benchmark yourself with `flutter test tool/benchmark_sqlite_test.dart`.
   protection.
 - Financial data should use ACID transactions and manual conflict review
   (`ConflictResolution.manual`) to avoid silent overwrites.
+
+### Multi-tenant / RLS isolation
+
+`logixa_db_sync` is a **row-sync engine, not an authorization layer**. It does
+not add a tenant filter to queries: every pull, push, RPC and realtime
+subscription runs with the credentials of the Supabase client you pass in.
+Isolation is therefore owned by the server and must be verified there:
+
+1. Add a tenant column to every synchronized table (for example
+   `tenant_id uuid not null default auth.uid()`), index it together with the
+   change-time column (`(tenant_id, updated_at, id)`), and enable RLS with a
+   policy such as
+   `using (tenant_id = (select tenant_id from public.profiles where id = auth.uid()))`.
+2. Authenticate the `SupabaseClient` before calling `controller.initialize()`
+   so the JWT carries the tenant claim; on sign-out call
+   `controller.clearLocalData()` (it wipes local rows, cursors, queues and
+   dead letters so the next account starts from scratch) before switching
+   users.
+3. Realtime: subscribe only to the tenant's rows. Supabase Realtime honors RLS
+   on `postgres_changes` when the channel is authorized with the user JWT; do
+   not publish tenant-wide channels from public anon keys.
+4. Optional client-side belt-and-braces: if a table is shared in one database,
+   stamp the tenant in `TableSyncConfig.beforeUpload` and filter in
+   `afterDownload`, and use `ConflictResolution.manual` where cross-tenant
+   writes would be unacceptable.
+
+If the server policy is wrong, the library cannot detect it — a mis-scoped
+policy will happily sync the wrong rows. Treat RLS policies as part of the
+release checklist alongside the app.
+
+## Publishing to pub.dev
+
+Publishing is done by the repository's GitHub Actions workflow
+(`.github/workflows/publish.yml`) using pub.dev **trusted publishing** (OIDC).
+It runs on a semver tag:
+
+```bash
+git tag v3.6.0 && git push origin v3.6.0
+```
+
+or manually from the Actions tab (`workflow_dispatch`, choose the ref). The
+workflow runs format, analyze, tests, the API snapshot check and a
+`dart pub publish --dry-run` before the real publish, and it is bound to the
+`flutter-release` GitHub environment — a protected environment with required
+reviewers, so the run pauses at the approval gate until a maintainer approves
+it. The pub.dev trusted-publisher configuration for this package must list the
+repository, workflow file `publish.yml` and environment `flutter-release`.
+
+Do **not** expect `dart pub publish --force` run from a local terminal to go
+through unattended: it starts an interactive browser OAuth flow and prints
+`Waiting for your authorization...` until you complete it in the browser. A
+hanging local publish is therefore an OAuth prompt, not a repository problem;
+use the tag workflow instead.
 
 ## Example
 

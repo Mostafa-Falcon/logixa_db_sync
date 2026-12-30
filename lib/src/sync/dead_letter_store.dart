@@ -134,12 +134,15 @@ class DeadLetterStore {
   final int maxEntries;
 
   final List<DeadLetter> _entries = <DeadLetter>[];
+  Future<void> _mutations = Future<void>.value();
 
   /// Unmodifiable snapshot of dead-lettered items, oldest first.
   List<DeadLetter> get entries => List<DeadLetter>.unmodifiable(_entries);
 
   /// Loads persisted entries.
-  Future<void> load() async {
+  Future<void> load() => _serialized(_load);
+
+  Future<void> _load() async {
     _entries.clear();
     final raw = await localDb.getMeta(storageKey);
     if (raw == null || raw.isEmpty) return;
@@ -189,29 +192,54 @@ class DeadLetterStore {
   );
 
   /// Removes a dead-letter entry by [id].
-  Future<void> remove(String id) async {
-    _entries.removeWhere((entry) => entry.id == id);
-    await _persist();
-  }
+  ///
+  /// Persistence-first: the entry stays visible in memory if the storage
+  /// write fails, so the session never hides an item that is still stored.
+  Future<void> remove(String id) => _serialized(() async {
+    final next = _entries.where((entry) => entry.id != id).toList();
+    await _writeSnapshot(next);
+    _replace(next);
+  });
 
   /// Removes all dead-letter entries.
-  Future<void> clear() async {
-    _entries.clear();
+  Future<void> clear() => _serialized(() async {
     await localDb.removeMeta(storageKey);
-  }
+    _entries.clear();
+  });
 
-  Future<void> _record(DeadLetter entry) async {
+  Future<void> _record(DeadLetter entry) => _serialized(() async {
     // Replace a previous entry for the same item so retries do not accumulate.
-    _entries.removeWhere((existing) => existing.id == entry.id);
-    _entries.add(entry);
-    if (_entries.length > maxEntries) {
-      _entries.removeRange(0, _entries.length - maxEntries);
+    final next = _entries.where((existing) => existing.id != entry.id).toList()
+      ..add(entry)
+      ..sort((a, b) => a.failedAt.compareTo(b.failedAt));
+    // Bound the list to the newest entries by [failedAt], so one late-arriving
+    // record cannot evict a newer failure the host has not seen yet.
+    if (next.length > maxEntries) {
+      next.removeRange(0, next.length - maxEntries);
     }
-    await _persist();
+    await _writeSnapshot(next);
+    _replace(next);
+  });
+
+  /// Runs [action] after every previously started mutation settled.
+  ///
+  /// Serializing the whole read-modify-persist-commit sequence means two
+  /// concurrent records cannot both start from the same snapshot and drop one
+  /// another. A failed mutation does not block the ones queued behind it.
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final result = _mutations.catchError((Object _) {}).then((_) => action());
+    _mutations = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
   }
 
-  Future<void> _persist() => localDb.setMeta(
-    storageKey,
-    jsonEncode(_entries.map((entry) => entry.toJson()).toList()),
-  );
+  Future<void> _writeSnapshot(List<DeadLetter> entries) {
+    final encoded = jsonEncode(entries.map((entry) => entry.toJson()).toList());
+    return localDb.setMeta(storageKey, encoded);
+  }
+
+  void _replace(List<DeadLetter> next) {
+    _entries
+      ..clear()
+      ..addAll(next);
+  }
 }

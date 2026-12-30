@@ -1,5 +1,52 @@
 # Changelog
 
+## 3.6.0
+
+- **Offline queues are now truly concurrency-safe (P0).** `CommandQueue` and
+  `DeadLetterStore` serialize the whole read-modify-persist-commit sequence on
+  a mutation lock, so two concurrent `enqueue` / `recordOperation` calls can
+  no longer both start from the same in-memory snapshot and drop one another
+  (the previous implementation only chained the storage write, not the
+  snapshot it wrote). Both are persistence-first: a failed write leaves the
+  in-memory list untouched, so the session keeps matching what the next launch
+  will load.
+- **`CommandQueue.load()` survives corruption.** A truncated or non-JSON
+  record no longer throws on startup; malformed entries (missing id /
+  commandName / numeric createdAt) are skipped, the remaining commands are
+  re-saved in `createdAt` order, and the queue still sorts on `enqueue`.
+- **`DeadLetterStore` bounds by newest failure.** Entries are ordered by
+  `failedAt` before trimming to `maxEntries`, so one late-arriving record can
+  no longer evict a newer failure the host has not seen yet.
+- **`DocumentCache` index I/O and race fix.** The tracked-key list is loaded
+  once and cached; concurrent `putJson` / `remove` calls coalesce their index
+  writes on a single serialized chain instead of re-reading and re-writing the
+  index on every call (which lost entries under concurrency). A corrupt index
+  is treated as empty instead of making every cache access throw.
+- **Truthful engine status and events for single-table calls.** `pullTable`,
+  `pushTable` and `syncTable` now update `SyncEngine.status` from the result
+  of their pass (previously the status left over from an earlier pass could
+  be read after them), and every pass emits `SyncEventType.syncStarted` so
+  `SyncController` reports `SyncStatus.syncing` while a pass runs. A pull is
+  only allowed to advance the persisted cursor when it completed; a cancelled
+  pull keeps its in-memory position but no longer persists a cursor past rows
+  that never reached the local database.
+- **Config and backoff validation.** `SyncConfig` rejects a non-positive
+  `autoSyncInterval`, negative `retryBaseDelay` / `retryMaxDelay` /
+  `realtimeThrottle`, and a `retryMaxDelay` smaller than `retryBaseDelay`.
+  `_backoff` treats attempt 0 as attempt 1 (it used to truncate `pow(2, -1)`
+  to zero and schedule an instant retry storm) and clamps the exponent so a
+  long-lived queue cannot overflow the integer arithmetic.
+- **README: publishing and multi-tenant guidance.** Documented how the
+  GitHub Actions trusted-publishing workflow publishes to pub.dev (tag +
+  `flutter-release` environment approval, not the interactive local
+  `dart pub publish` OAuth prompt) and the server-side isolation this library
+  expects (RLS / tenant column; it is a row-sync engine, not an auth layer).
+- Added `test/durability_test.dart` (13 tests) covering persistence-first
+  queue/dead-letter writes, concurrent enqueue and record bursts, corrupt
+  storage recovery, document-cache index integrity, and single-table cursor
+  persistence; `test/queue_persistence_test.dart` gained config-validation
+  cases (140 tests total).
+
 ## 3.5.0
 
 - **Persisted composite pull cursor (`SyncCursor`, `(changeTime, recordId)`).**
