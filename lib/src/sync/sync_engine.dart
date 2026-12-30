@@ -104,13 +104,44 @@ class SyncEngine {
   /// keys, so a realtime payload narrowed by RLS projections still matches
   /// its upload.
   final Map<String, Map<String, dynamic>> _uploadedPayloads = {};
+
+  /// Local revision of the row at the moment its upload was acknowledged,
+  /// keyed like [_uploadedPayloads].
+  ///
+  /// A local edit bumps [SyncRecord.localRevision] by one; a revision higher
+  /// than the uploaded one means the row was written again after the upload,
+  /// even when both writes share the same millisecond.
+  final Map<String, int> _uploadedRevisions = {};
+
+  /// Latest remote change time at which a deletion was already applied for
+  /// a table (realtime delete event or pulled delete), keyed by table name.
+  ///
+  /// A realtime delete removes the row and its mapping locally, so a later
+  /// pull listing the same row cannot tell from local state that the delete
+  /// was already applied. Remembering the instant lets the pull skip a row
+  /// whose change time is not newer than the deletion that was applied,
+  /// without ever hiding a later re-creation (which bumps the timestamp).
+  final Map<String, DateTime> _deletedAtChangeTimes = {};
   final Map<String, CommandHandler> _commandHandlers = {};
   final Random _jitter = Random.secure();
 
   static String _conflictKey(String table, String localId) =>
       '$table::$localId';
 
+  /// Device clock as UTC.
+  ///
+  /// Mappings, cursors and the upload watermark are compared with UTC values
+  /// (`_parseDateTime` returns UTC, remote stamps are UTC), so every instant
+  /// the engine records uses this clock. A local `DateTime.now()` would break
+  /// the comparison on machines set to a non-UTC timezone.
+  static DateTime _now() => DateTime.now().toUtc();
+
   Future<void> _gate = Future<void>.value();
+
+  /// Completes once [dispose] has finished closing the engine. Queued
+  /// callers that arrived before [dispose] wait for it before they are
+  /// rejected, so they never run against a closed local database.
+  final Completer<void> _disposalComplete = Completer<void>();
   Future<Map<String, SyncTableResult>>? _activeSyncAll;
   int _activeSyncCount = 0;
   SyncStatus _status = SyncStatus.idle;
@@ -286,7 +317,11 @@ class SyncEngine {
     );
 
     if (change.type == RemoteChangeType.delete) {
-      await _applyRemoteDeletion(table, change.recordId);
+      await _applyRemoteDeletion(
+        table,
+        change.recordId,
+        remoteTimestamp: change.timestamp,
+      );
       return;
     }
 
@@ -300,15 +335,24 @@ class SyncEngine {
       // This must go through conflict resolution: a dirty local row keeps the
       // user's edit and is re-pushed, instead of being silently destroyed by a
       // realtime event that can arrive out of order.
-      await _applyRemoteDeletion(table, change.recordId);
+      await _applyRemoteDeletion(
+        table,
+        change.recordId,
+        remoteTimestamp: change.timestamp,
+      );
       return;
     }
-    await _applyRemoteRow(table, row);
-    // Advance the cursor on the same keyset the pull pages by: change time
-    // first, then the row id. A realtime echo of a row that is older than the
-    // cursor must not pull the cursor backwards.
+    // Realtime echo of our own upload: a server that re-stamps `updated_at`
+    // with its own clock delivers a row whose timestamp is later than our
+    // upload even though every uploaded column still holds the uploaded value.
+    // If the local row was edited while the upload was in flight it is dirty
+    // and newer than the echoed copy, so applying the echo would discard that
+    // edit. `_isEchoOfOwnUpload` also refuses partial projections as proof of
+    // an echo. The echo is dropped here and the edit is pushed by the next
+    // pass; an unchanged clean row is a no-op and still advances the cursor.
+    final changeTime = _rowChangeTime(row);
     final candidate = SyncCursor(
-      changeTime: _rowChangeTime(row),
+      changeTime: changeTime,
       recordId: change.recordId,
     );
     final current = _cursors[table];
@@ -316,6 +360,48 @@ class SyncEngine {
       _cursors[table] = candidate;
       await _persistCursor(table);
     }
+    final rowDeleted = row['deleted_at'] != null || row['_is_deleted'] == true;
+    if (!rowDeleted) {
+      final mapping =
+          await localDb.getSyncRecordByRemoteId(table, change.recordId) ??
+          await localDb.getSyncRecord(table, change.recordId);
+      if (mapping != null) {
+        final localRow = await localDb.getById(
+          table,
+          mapping.localId,
+          includeDeleted: true,
+        );
+        final localDeleted =
+            mapping.isDeleted ||
+            (localRow != null && localRow['deleted_at'] != null);
+        final localDirty = mapping.isDirty || localDeleted;
+        // A clean row holding the same data is a no-op echo: nothing to
+        // apply, no events, no download counter.
+        if (!localDirty && !_rowsDiffer(localRow, row)) return;
+        if (localDirty) {
+          final isEcho = _isEchoOfOwnUpload(
+            table,
+            mapping,
+            row,
+            // A partial projection never proves the echo.
+            projectionComplete: columns == null,
+            localRow: localRow,
+          );
+          // Drop the event only when the echoed upload is the version the
+          // local row still holds; a local edit made after the upload stays
+          // dirty and wins the conflict below.
+          if (_echoHoldsCurrentLocalRow(
+            isEcho: isEcho,
+            localRow: localRow,
+            remoteRow: row,
+          )) {
+            await _markEchoConsumed(mapping, echoChangeTime: changeTime);
+            return;
+          }
+        }
+      }
+    }
+    await _applyRemoteRow(table, row, appliedChangeTime: changeTime);
   });
 
   /// Applies a remote deletion (realtime delete or a row that vanished) using
@@ -324,7 +410,11 @@ class SyncEngine {
   /// A clean local row is removed; a row with pending local edits becomes an
   /// `updateDelete` conflict and follows the table's conflict resolution, so a
   /// realtime event can never silently discard unsynced work.
-  Future<void> _applyRemoteDeletion(String table, String remoteId) async {
+  Future<void> _applyRemoteDeletion(
+    String table,
+    String remoteId, {
+    DateTime? remoteTimestamp,
+  }) async {
     final mapping = await localDb.getSyncRecordByRemoteId(table, remoteId);
     if (mapping == null) return;
     final localRow = await localDb.getById(
@@ -336,11 +426,51 @@ class SyncEngine {
         mapping.isDeleted ||
         (localRow != null && localRow['deleted_at'] != null);
     final localDirty = mapping.isDirty || localDeleted;
+    // A realtime delete is applied with the row's own change time:
+    // `deleted_at` when the remote row was soft-deleted, otherwise the event
+    // timestamp. Advancing the cursor past it means a later pull does not
+    // re-import the row from a remote listing that still contains the delete
+    // (or from a duplicate event). The cursor only moves forward.
+    //
+    // Only a genuinely clean local row is deleted without conflict: that is
+    // the echo of a deletion this client already applied (a duplicate event)
+    // or a delete of a row with no pending work. A realtime delete that races
+    // a pending local edit goes through conflict resolution below.
+    final changeTime =
+        remoteTimestamp ??
+        _parseDateTime(localRow?['deleted_at']) ??
+        _parseDateTime(localRow?['updated_at']);
+    if (changeTime != null) {
+      final candidate = SyncCursor(changeTime: changeTime, recordId: remoteId);
+      final current = _cursors[table];
+      if (current == null || candidate.isAfter(current)) {
+        _cursors[table] = candidate;
+        await _persistCursor(table);
+      }
+    }
     if (!localDirty) {
+      // The delete was observed at [changeTime]. Remember the instant even
+      // though the row and its mapping are gone: a remote that still lists
+      // the row under the same change time (same row id, same timestamp) has
+      // nothing new to deliver. A later re-creation of the row carries a
+      // newer timestamp and is pulled normally.
+      if (changeTime != null) {
+        _rememberAppliedDeletion(table, changeTime);
+      }
       await localDb.hardDelete(table, mapping.localId);
       return;
     }
-    final remoteDeletedAt = DateTime.now();
+    final remoteDeletedAt = _now();
+    // The delete happened when the event was raised (or, for a soft-deleted
+    // remote row, when `deleted_at` was stamped). Compare that instant with
+    // the local row's own edit time: an edit made after the delete is the
+    // newer write and wins lastWriteWins; an edit made before it loses, as a
+    // remote delete of a clean row always does.
+    final deleteTime =
+        remoteTimestamp ??
+        _parseDateTime(localRow?['deleted_at']) ??
+        _parseDateTime(localRow?['updated_at']) ??
+        remoteDeletedAt;
     final conflict = Conflict(
       id: '${table}_${mapping.localId}_${remoteDeletedAt.millisecondsSinceEpoch}',
       tableName: table,
@@ -350,8 +480,8 @@ class SyncEngine {
       localData: localRow ?? const <String, dynamic>{},
       remoteData: const <String, dynamic>{},
       localUpdatedAt: _parseDateTime(localRow?['updated_at']),
-      remoteUpdatedAt: remoteDeletedAt,
-      detectedAt: DateTime.now(),
+      remoteUpdatedAt: deleteTime,
+      detectedAt: remoteDeletedAt,
       suggestedResolution: config.resolutionFor(table),
     );
     final resolution = _resolveStrategy(table, conflict);
@@ -360,13 +490,17 @@ class SyncEngine {
         type: SyncEventType.conflictDetected,
         tableName: table,
         conflict: conflict.copyWith(suggestedResolution: resolution),
-        timestamp: DateTime.now(),
+        timestamp: remoteDeletedAt,
       ),
     );
+    // Note: no `localEditedAfterRemoteWrite` here. A realtime delete is not
+    // an echo of an upload (uploads never delete the row); treating a recent
+    // upload's watermark as "the local edit is newer" would let a legitimate
+    // remote deletion lose to a local edit made before the delete happened.
     final effective = _effectiveResolution(
       resolution: resolution,
       remoteDeleted: true,
-      remoteUpdatedAt: remoteDeletedAt,
+      remoteUpdatedAt: deleteTime,
       localUpdatedAt: _parseDateTime(localRow?['updated_at']),
     );
     if (effective == ConflictResolution.manual) {
@@ -703,13 +837,40 @@ class SyncEngine {
   Future<void> dispose() async {
     _disposed = true;
     _cancelRequested = true;
-    if (!_eventController.isClosed) {
-      await _eventController.close();
+    try {
+      // Let the pass in flight finish before the caller closes the local
+      // database or releases resources: its last storage writes still run
+      // against an open database. A new call arriving after this point is
+      // rejected by the `_disposed` check without waiting.
+      await _gate;
+    } finally {
+      if (!_eventController.isClosed) {
+        await _eventController.close();
+      }
+      if (!_disposalComplete.isCompleted) _disposalComplete.complete();
     }
   }
 
+  /// Runs [action] after every previously queued engine action has settled.
+  ///
+  /// The gate is swallowed with `onError`, so a pass that threw does not
+  /// poison the following ones. Callers notice `dispose()` by the `_disposed`
+  /// flag: a wait that only starts after disposal completes right away
+  /// (without the action) and a wait that was already queued chains the
+  /// disposal wait and checks the flag again once it is its turn. A caller
+  /// that invoked the engine before `dispose()` therefore observes the
+  /// disposal only after the in-flight pass has finished touching storage,
+  /// while a caller invoking it afterwards never starts a new pass.
   Future<T> _serialized<T>(Future<T> Function() action) {
-    final next = _gate.then((_) => action());
+    // A call made while a pass is running queues behind it; if the engine is
+    // disposed in the meantime the waiter is released once the disposal has
+    // finished (so the pass can still persist its state) and never starts.
+    final afterDispose = _disposed;
+    final next = _gate.then((_) async {
+      if (afterDispose) await _disposalComplete.future;
+      if (_disposed) throw StateError('SyncEngine has been disposed');
+      return action();
+    });
     _gate = next.then((_) {}, onError: (Object _) {});
     return next;
   }
@@ -973,10 +1134,17 @@ class SyncEngine {
     await _persistCursor(table);
   }
 
+  /// Applies a remote row to the local database.
+  ///
+  /// [appliedChangeTime] is the change time announced for this row by the
+  /// pull listing or the realtime event. For a pulled row it equals the
+  /// row's own change time; a realtime event may carry a later instant than
+  /// the snapshot read back, which is the version this client has applied.
   Future<void> _applyRemoteRow(
     String table,
     Map<String, dynamic> rawRow, {
     SyncTableResult? result,
+    DateTime? appliedChangeTime,
   }) async {
     final tableConfig = config.configFor(table);
     final transform =
@@ -997,14 +1165,33 @@ class SyncEngine {
     // Same ordering key as the remote query: the later of `updated_at` and
     // `deleted_at`, so a soft delete always wins over a stale `updated_at`.
     final remoteUpdatedAt = _rowChangeTime(row);
+    // The deletion was already applied from a realtime event: a pull that
+    // still lists the row at the same (or older) change time carries nothing
+    // new. A re-creation bumps the timestamp and is applied normally.
+    final appliedDeletionAt = _deletedAtChangeTimes[table];
+    if (appliedDeletionAt != null &&
+        !remoteUpdatedAt.isAfter(appliedDeletionAt)) {
+      return;
+    }
     final remoteDeleted =
         row['deleted_at'] != null || row['_is_deleted'] == true;
+
+    // A remote update clears any earlier deletion for the table: a row
+    // written after the last applied deletion is live again, and stamps
+    // from the server clock are not guaranteed to move strictly forward.
+    if (!remoteDeleted) _deletedAtChangeTimes.remove(table);
 
     var mapping =
         await localDb.getSyncRecordByRemoteId(table, remoteId) ??
         await localDb.getSyncRecord(table, remoteId);
     if (mapping == null) {
-      if (remoteDeleted) return;
+      if (remoteDeleted) {
+        // A deletion pulled for a row this client no longer has is still a
+        // deletion that was applied: a realtime delete of the same version
+        // arriving afterwards is a duplicate, not a conflict.
+        _rememberAppliedDeletion(table, remoteUpdatedAt);
+        return;
+      }
       await localDb.applyRemoteRecord(table, row);
       result?.downloaded++;
       return;
@@ -1034,6 +1221,10 @@ class SyncEngine {
     if (!localDirty) {
       _uploadedPayloads.remove(_conflictKey(table, mapping.localId));
       if (remoteDeleted) {
+        // A soft delete pulled for an already clean row: remember its instant
+        // so a realtime delete of the same version is a no-op, not a
+        // conflict with nothing pending.
+        _rememberAppliedDeletion(table, remoteUpdatedAt);
         await localDb.hardDelete(table, mapping.localId);
         result?.deleted++;
       } else {
@@ -1079,17 +1270,71 @@ class SyncEngine {
       ),
     );
 
+    // The upload watermark is the device-clock instant this client sent the
+    // write. Any remote stamp older than that (beyond clock drift) belongs to
+    // a write that happened before the upload and is only arriving now: our
+    // later upload wins.
+    final uploadedAt = mapping.uploadedAt;
+    final uploadWins =
+        !remoteDeleted &&
+        uploadedAt != null &&
+        !_isServerStampAfterUpload(uploadedAt, row['updated_at']);
+    // An upload echo is recognised structurally: the remote row still holds
+    // every payload column this client uploaded, only the server-managed
+    // timestamps differ (a server `now()` or trigger re-stamped the write).
+    // Then the local row holds the newer edit and wins, however far the
+    // server clock is ahead. A genuinely remote write changes at least one
+    // payload column, so it is not an echo and the newer write wins.
+    final localEditTime =
+        _parseDateTime(localRow?['updated_at']) ?? mapping.localUpdatedAt;
+    final remoteStamp = _parseDateTime(row['updated_at']);
+    final isEcho = _isEchoOfOwnUpload(
+      table,
+      mapping,
+      row,
+      // A partial projection never proves the echo.
+      projectionComplete: tableConfig.columns == null,
+      localRow: localRow,
+    );
+    // An echo confirms the server holds the version this client uploaded. The
+    // upload instant is the device clock; a local write stamped after it
+    // happened while the request was in flight (or after the ack) and is a
+    // newer version than the echo.
+    // A local edit can land in the same millisecond as the upload was sent
+    // (or before, when the wall clock steps back): the monotonic revision
+    // tells whether the row was written again after the uploaded snapshot.
+    final localEditAfterUpload =
+        uploadedAt != null &&
+        (mapping.localRevision >
+                (_uploadedRevisions[_conflictKey(table, mapping.localId)] ??
+                    mapping.localRevision) ||
+            localEditTime.isAfter(uploadedAt));
     final effective = _effectiveResolution(
       resolution: resolution,
-      remoteDeleted: remoteDeleted,
+      remoteDeleted: remoteDeleted || uploadWins,
       remoteUpdatedAt: remoteUpdatedAt,
-      localUpdatedAt:
-          _parseDateTime(localRow?['updated_at']) ?? mapping.localUpdatedAt,
-      localEditedAfterRemoteWrite:
-          _isEchoOfOwnUpload(table, mapping, row) ||
-          _editedAfterUpload(table, mapping, localRow),
-      uploadedAt: mapping.uploadedAt,
+      localUpdatedAt: localEditTime,
+      localEditedAfterRemoteWrite: isEcho && localEditAfterUpload,
+      // A remote stamp older than the upload is never an echo: the echo is
+      // stamped at (or after) the upload.
+      uploadedAt: uploadWins ? null : uploadedAt,
     );
+    // A realtime event carries the change time the server published for
+    // this row; when it is the newer write, that is the version now applied.
+    final appliedAt =
+        appliedChangeTime != null && appliedChangeTime.isAfter(remoteUpdatedAt)
+        ? appliedChangeTime
+        : remoteUpdatedAt;
+    if (isEcho &&
+        !remoteDeleted &&
+        !localEditAfterUpload &&
+        remoteStamp != null) {
+      // The echo carries exactly the version this client uploaded and the
+      // local row still holds it: nothing to apply. Record the echo's own
+      // change time as the applied version, so a later remote write is still
+      // seen as newer and a repeated pull of the same echo is a no-op.
+      await _markEchoConsumed(mapping, echoChangeTime: remoteUpdatedAt);
+    }
 
     if (effective == ConflictResolution.manual) {
       _deferredConflictKeys.add(_conflictKey(table, mapping.localId));
@@ -1100,6 +1345,7 @@ class SyncEngine {
         effective,
         mapping: mapping,
         result: result,
+        appliedChangeTime: appliedAt,
       );
       // `clientWins` keeps the local row as the source of truth. If the
       // remote version was an older copy nobody else has touched since, the
@@ -1109,6 +1355,18 @@ class SyncEngine {
       // resolved conflict, so it is not overwritten by lagging clients.
       if (effective == ConflictResolution.clientWins) {
         _uploadedPayloads.remove(_conflictKey(table, mapping.localId));
+      }
+      if (remoteDeleted || uploadWins) {
+        // The pulled deletion was applied (the row is gone or its tombstone
+        // is being pushed): a realtime delete of the same version is a
+        // duplicate from here on.
+        _rememberAppliedDeletion(table, remoteUpdatedAt);
+      }
+      if (effective == ConflictResolution.serverWins) {
+        // The remote version (or the deletion) replaced the local row: the
+        // remembered upload no longer describes what the server holds.
+        _uploadedPayloads.remove(_conflictKey(table, mapping.localId));
+        _uploadedRevisions.remove(_conflictKey(table, mapping.localId));
       }
     }
   }
@@ -1145,7 +1403,14 @@ class SyncEngine {
       localUpdatedAt: conflict.localUpdatedAt,
       localEditedAfterRemoteWrite:
           mapping != null &&
-          _isEchoOfOwnUpload(conflict.tableName, mapping, conflict.remoteData),
+          _isEchoOfOwnUpload(
+            conflict.tableName,
+            mapping,
+            conflict.remoteData,
+            projectionComplete:
+                config.configFor(conflict.tableName).columns == null,
+            localRow: conflict.localData,
+          ),
       uploadedAt: mapping?.uploadedAt,
     );
     await _applyResolution(
@@ -1181,10 +1446,11 @@ class SyncEngine {
     ConflictResolution effective, {
     SyncRecord? mapping,
     SyncTableResult? result,
+    DateTime? appliedChangeTime,
   }) async {
     final table = conflict.tableName;
     final tableConfig = config.configFor(table);
-    final now = DateTime.now();
+    final now = _now();
     final resolvedMapping =
         mapping ??
         await localDb.getSyncRecord(table, conflict.localId) ??
@@ -1206,6 +1472,74 @@ class SyncEngine {
         // The local row is the source of truth again: the upload watermark
         // that identified the previous upload's echo no longer describes
         // what is on the server, and the next push sends a new payload.
+        //
+        // If the "conflict" is really the echo of our own upload (the server
+        // already holds this exact local row - typical when the acknowledgement
+        // of the upload failed and the queued completion re-read the server
+        // row), there is nothing to push: keeping the mapping dirty would
+        // re-upload the same data on the next pass. Only a local delete that
+        // still has to reach an existing remote row stays dirty.
+        final localDeletionAt = conflict.localData['deleted_at'];
+        final wasDeletedLocally =
+            resolvedMapping.isDeleted || localDeletionAt != null;
+        final remoteRow = conflict.remoteData;
+        final localRow = conflict.localData;
+        // A row was deleted remotely and came back (or the delete was
+        // reverted) while this side still holds a local edit: the server row
+        // is not deleted, so `_rowsDiffer` decides. If it equals the local
+        // row the local side simply does not need to push.
+        final serverHoldsLocalRow =
+            !remoteDeleted &&
+            !wasDeletedLocally &&
+            remoteRow.isNotEmpty &&
+            localRow.isNotEmpty &&
+            !_rowsDiffer(localRow, remoteRow);
+        final needsPush =
+            !serverHoldsLocalRow || (wasDeletedLocally && !remoteDeleted);
+        // When the server already holds the local row there is nothing left
+        // to push: the mapping is already clean and stays clean, the upload
+        // happened and its echo arrived. Keeping it dirty would re-upload the
+        // same payload every pass.
+        if (!needsPush) {
+          _uploadedPayloads.remove(
+            _conflictKey(table, resolvedMapping.localId),
+          );
+          await localDb.saveSyncRecord(
+            resolvedMapping
+                .copyWith(
+                  remoteId: remoteId,
+                  remoteUpdatedAt:
+                      remoteUpdatedAt ?? resolvedMapping.remoteUpdatedAt,
+                  isDirty: false,
+                  isDeleted: false,
+                )
+                .clearUploadedAt(),
+          );
+          break;
+        }
+        // A local soft delete that wins over a remote row that still exists
+        // has to remove that row on the server: the push uploads the local
+        // row as a soft-deleted tombstone, and `_uploadRow` only calls
+        // `remote.delete` when the marker is already set. Restoring the
+        // `deleted_at` column from the original local snapshot keeps the
+        // pending delete visible to the upload. A local edit that wins over a
+        // remote row that no longer exists locally (server applied a copy
+        // and wiped the row first) must be re-inserted so it is visible and
+        // can be pushed again.
+        //
+        // Restore the row *before* saving the dirty mapping: a storage
+        // failure in between must never leave a mapping that says "dirty"
+        // while the row itself is still soft-deleted or missing.
+        if (wasDeletedLocally && !remoteDeleted) {
+          await localDb.update(table, resolvedMapping.localId, {
+            'deleted_at': localDeletionAt ?? now.millisecondsSinceEpoch,
+          }, preserveTimestamps: true);
+        } else if (localRow.isNotEmpty && !serverHoldsLocalRow) {
+          await localDb.update(table, resolvedMapping.localId, {
+            ...localRow,
+            'id': resolvedMapping.localId,
+          }, preserveTimestamps: true);
+        }
         await localDb.saveSyncRecord(
           resolvedMapping
               .copyWith(
@@ -1225,11 +1559,22 @@ class SyncEngine {
         } else {
           // The server copy replaced the local row: that is now the base
           // version, so the upload watermark no longer describes the row.
+          // The applied version is the copy's own change time: a pull that
+          // lists the same row again at the same position is an echo and must
+          // not be re-applied, while any later remote write is newer (both
+          // the pull cursor and the realtime stream carry server timestamps
+          // on the same clock). Using the device clock here would make every
+          // repeated pull of the same copy look newer whenever the server
+          // clock runs ahead.
           await localDb.applyRemoteRecord(
             table,
             conflict.remoteData,
             mapping: resolvedMapping
-                .copyWith(remoteId: remoteId)
+                .copyWith(
+                  remoteId: remoteId,
+                  remoteUpdatedAt: remoteUpdatedAt,
+                  localUpdatedAt: appliedChangeTime ?? remoteUpdatedAt ?? now,
+                )
                 .clearUploadedAt(),
           );
           result?.downloaded++;
@@ -1282,6 +1627,16 @@ class SyncEngine {
     );
   }
 
+  /// Remembers that a deletion was applied for [table] at [changeTime].
+  /// Only the latest instant per table is kept: the check is "was this row
+  /// deleted at or before the last applied deletion".
+  void _rememberAppliedDeletion(String table, DateTime changeTime) {
+    final current = _deletedAtChangeTimes[table];
+    if (current == null || changeTime.isAfter(current)) {
+      _deletedAtChangeTimes[table] = changeTime;
+    }
+  }
+
   ConflictResolution _effectiveResolution({
     required ConflictResolution resolution,
     required bool remoteDeleted,
@@ -1316,25 +1671,12 @@ class SyncEngine {
         : ConflictResolution.clientWins;
   }
 
-  /// Whether the local row holds an edit made after the last upload.
-  ///
-  /// Uses the row's own `updated_at` (the local edit time, which the upload
-  /// never touches) when the mapping was written by a release that predates
-  /// the persisted [SyncRecord.uploadedAt] watermark.
-  bool _editedAfterUpload(
-    String table,
-    SyncRecord mapping,
-    Map<String, dynamic>? localRow,
-  ) {
-    final uploadedAt = mapping.uploadedAt;
-    if (uploadedAt == null) return false;
-    final localUpdatedAt = _parseDateTime(localRow?['updated_at']);
-    if (localUpdatedAt == null) return false;
-    return localUpdatedAt.isAfter(uploadedAt);
-  }
-
   /// Whether the remote row at [remoteUpdatedAt] is the echo of the last
   /// upload recorded in the mapping watermark ([SyncRecord.uploadedAt]).
+  ///
+  /// Exact match only: a server that keeps the uploaded `updated_at` stamps
+  /// the echo with the same instant. A server that re-stamps with its own
+  /// clock is handled structurally by [_isEchoOfOwnUpload].
   static bool _isEchoByWatermark(
     DateTime? uploadedAt,
     DateTime? remoteUpdatedAt,
@@ -1343,40 +1685,135 @@ class SyncEngine {
     return uploadedAt.isAtSameMomentAs(remoteUpdatedAt);
   }
 
-  /// Whether [remoteRow] is the unchanged echo of a payload this engine
-  /// uploaded for the row [mapping] refers to.
+  /// Whether [remoteRow] is the echo of a payload this engine uploaded for
+  /// [mapping] (or, after a restart, the echo of the version recorded by the
+  /// persisted watermark).
   ///
-  /// True when the upload happened in this process and every column that was
-  /// uploaded still holds the uploaded value on the server. A realtime event
-  /// with a projection (only `id`/`updated_at`) is not treated as an echo
-  /// here; it falls back to the persisted watermark.
+  /// An echo is recognised structurally: every payload column still holds the
+  /// value this client uploaded, and only the server-managed timestamps
+  /// (`updated_at`, `deleted_at`) differ. That holds however far ahead the
+  /// server clock is.
+  ///
+  /// The structural check alone is not enough to call a row an echo: a server
+  /// trigger that fills one of the uploaded columns (or a remote write that
+  /// lands on the same value) still matches. Two guards on top:
+  /// * the remote stamp must not predate the upload ([SyncRecord.uploadedAt]
+  ///   records the device-clock instant the upload was sent, compared with the
+  ///   skew tolerance in [_isServerStampAfterUpload]);
+  /// * the remote row only describes the uploaded version. If the local row
+  ///   was edited again after the upload, the echo is older than the local
+  ///   row and must not be applied over it.
+  ///
+  /// A partial projection (missing uploaded columns) can never prove the
+  /// echo, so it is never treated as one.
+  ///
+  /// After a restart the in-memory payload is gone; the persisted watermark
+  /// ([SyncRecord.uploadedAt]) plus a local row edited after the upload
+  /// identifies the echo when the remote row matches the local payload and
+  /// the remote stamp is not older than the upload.
   bool _isEchoOfOwnUpload(
     String table,
     SyncRecord mapping,
+    Map<String, dynamic> remoteRow, {
+    bool projectionComplete = true,
+    Map<String, dynamic>? localRow,
+  }) {
+    final uploaded = _uploadedPayloads[_conflictKey(table, mapping.localId)];
+    if (uploaded != null && uploaded.isNotEmpty) {
+      if (!projectionComplete) {
+        // A partial remote row cannot carry every uploaded column: it lacks
+        // the columns the projection left out, so it cannot prove the echo.
+        return false;
+      }
+      final uploadedAt =
+          mapping.uploadedAt ?? _parseDateTime(uploaded['updated_at']);
+      if (uploadedAt != null &&
+          !_isServerStampAfterUpload(uploadedAt, remoteRow['updated_at'])) {
+        return false;
+      }
+      return _samePayload(uploaded, remoteRow);
+    }
+    final uploadedAt = mapping.uploadedAt;
+    if (uploadedAt == null || localRow == null || !projectionComplete) {
+      return false;
+    }
+    // The persisted watermark marks the instant of the upload. After a
+    // restart the local row was edited after it (the in-process memory of the
+    // uploaded snapshot is gone), and the remote row must still match that
+    // local payload and be stamped no earlier than the upload.
+    final localUpdatedAt = _parseDateTime(localRow['updated_at']);
+    if (localUpdatedAt == null || !localUpdatedAt.isAfter(uploadedAt)) {
+      return false;
+    }
+    if (!_isServerStampAfterUpload(uploadedAt, remoteRow['updated_at'])) {
+      return false;
+    }
+    return _samePayload(localRow, remoteRow);
+  }
+
+  /// Whether an echo described by [isEcho] still holds the version currently
+  /// stored locally.
+  ///
+  /// The uploaded payload still matches the remote row, but the local row may
+  /// have been edited after that upload (the user typed again while the
+  /// request was in flight, or after the acknowledgement). The echo then
+  /// carries an older version: applying it would discard the newer edit, so
+  /// the realtime path lets it fall through to conflict resolution instead of
+  /// dropping it.
+  bool _echoHoldsCurrentLocalRow({
+    required bool isEcho,
+    required Map<String, dynamic>? localRow,
+    required Map<String, dynamic> remoteRow,
+  }) {
+    if (!isEcho || localRow == null) return isEcho;
+    return !_rowsDiffer(localRow, remoteRow);
+  }
+
+  /// Records that the echo of this client's upload was consumed at
+  /// [echoChangeTime] (the remote row's change time).
+  ///
+  /// The persisted watermark ([SyncRecord.uploadedAt]) is cleared and the
+  /// mapping's applied version ([SyncRecord.localUpdatedAt]) moves to the
+  /// echo's own change time. Without the clear the watermark would keep
+  /// classifying every later remote write - even one made by another device
+  /// after the echo arrived - as the echo of this upload. Using the echo's
+  /// change time (not the device clock) means the next pull that lists the
+  /// same echo again is a no-op, while any later remote write is newer and is
+  /// applied. From here on the normal rules apply again.
+  Future<void> _markEchoConsumed(
+    SyncRecord mapping, {
+    required DateTime? echoChangeTime,
+  }) async {
+    final key = _conflictKey(mapping.tableName, mapping.localId);
+    _uploadedRevisions.remove(key);
+    await localDb.saveSyncRecord(
+      mapping
+          .copyWith(localUpdatedAt: echoChangeTime ?? _now())
+          .clearUploadedAt(),
+    );
+  }
+
+  /// True when [remoteRow] carries the same payload as [expected]: every
+  /// payload column matches and the remote row has no extra payload column.
+  ///
+  /// The server-managed columns `updated_at` and `deleted_at` and the
+  /// engine's internal `_`-prefixed markers are not payload: a server `now()`
+  /// or trigger re-stamps `updated_at` on the echo, which is still the same
+  /// version this client uploaded.
+  bool _samePayload(
+    Map<String, dynamic> expected,
     Map<String, dynamic> remoteRow,
   ) {
-    final uploaded = _uploadedPayloads[_conflictKey(table, mapping.localId)];
-    if (uploaded == null || uploaded.isEmpty) return false;
-    // `updated_at` is the one column the server may own: most schemas stamp
-    // `now()` or a trigger, so the echo carries the server clock instead of
-    // the uploaded value. It is verified against the upload watermark instead
-    // of for equality. Every other column must still match exactly.
-    for (final entry in uploaded.entries) {
-      final key = entry.key;
-      if (key == 'updated_at' || key == 'deleted_at') continue;
-      if (!remoteRow.containsKey(key)) continue;
-      if (!_sameValue(entry.value, remoteRow[key])) return false;
+    bool isPayloadKey(String k) =>
+        !k.startsWith('_') && k != 'deleted_at' && k != 'updated_at';
+    for (final key in expected.keys.where(isPayloadKey)) {
+      if (!remoteRow.containsKey(key)) return false;
+      if (!_sameValue(expected[key], remoteRow[key])) return false;
     }
-    final uploadedAt =
-        mapping.uploadedAt ?? _parseDateTime(uploaded['updated_at']);
-    final remoteUpdatedAt = _parseDateTime(remoteRow['updated_at']);
-    if (uploadedAt != null && remoteUpdatedAt != null) {
-      // The server either kept the uploaded value or re-stamped it with its
-      // own clock. Allow the (small) skew between the two clocks: a server
-      // behind ours stamps an echo slightly *before* the local upload time.
-      // A genuine other-client write after this upload can only be later.
-      final skew = remoteUpdatedAt.difference(uploadedAt).abs();
-      return skew <= _echoClockSkew || !remoteUpdatedAt.isBefore(uploadedAt);
+    // A remote payload with extra columns the local row never saw was written
+    // by someone else (or by a trigger), not uploaded by this client.
+    for (final key in remoteRow.keys.where(isPayloadKey)) {
+      if (!expected.containsKey(key)) return false;
     }
     return true;
   }
@@ -1385,6 +1822,22 @@ class SyncEngine {
   /// time and the server stamp of the echo. Covers ordinary NTP drift and the
   /// seconds of latency between sending the request and the server commit.
   static const Duration _echoClockSkew = Duration(seconds: 10);
+
+  /// Whether [remoteUpdatedAt] can be the server stamp of an upload this
+  /// client made at [uploadedAt] (device clock).
+  ///
+  /// An echo is stamped at (or after) the upload; it never carries a remote
+  /// timestamp meaningfully older than the moment the upload was sent. A
+  /// stamp clearly before [uploadedAt] belongs to a write that happened on
+  /// another device (or a server trigger) *before* this upload and is still
+  /// travelling towards us: applying it after our upload would roll the row
+  /// back. The skew only covers clock drift and request latency; a server
+  /// clock that runs ahead is always accepted.
+  bool _isServerStampAfterUpload(DateTime uploadedAt, Object? remoteUpdatedAt) {
+    final stamp = _parseDateTime(remoteUpdatedAt);
+    if (stamp == null) return true;
+    return !stamp.isBefore(uploadedAt.subtract(_echoClockSkew));
+  }
 
   /// Compares a locally uploaded value with the value the server returned.
   ///
@@ -1474,7 +1927,6 @@ class SyncEngine {
               table,
               localId: localId,
               remoteId: remoteId,
-              uploadedUpdatedAt: _parseDateTime(payloads[j]['updated_at']),
               payload: payloads[j],
               uploadedRevision: revisionsBefore[localId] ?? 0,
             );
@@ -1515,7 +1967,20 @@ class SyncEngine {
       // its own idempotent completion (see _enqueueDeliveredUpload); queueing
       // it again here would overwrite that entry's `notBefore` and remoteId.
       if (syncError.code != SyncErrorCode.localCommit) {
-        await _enqueueFailedUpload(table, row, syncError);
+        try {
+          await _enqueueFailedUpload(table, row, syncError);
+        } on Object catch (queueError) {
+          // The durable queue itself is unwritable (storage full, database
+          // locked while the app is closing). The failure is already recorded
+          // on the table result and the row keeps its dirty flag, so the next
+          // pass that can write retries it; letting this throw would abort
+          // the remaining rows of the pass for a condition they share.
+          final queueSyncError = SyncError.fromObject(
+            queueError,
+            tableName: table,
+          );
+          result.errors.add(queueSyncError.toString());
+        }
       }
       _emit(
         SyncEvent(
@@ -1628,7 +2093,6 @@ class SyncEngine {
         table,
         localId: localId,
         remoteId: remoteId,
-        uploadedUpdatedAt: _parseDateTime(payload['updated_at']),
         payload: payload,
         uploadedRevision: revisionBefore,
       );
@@ -1638,12 +2102,26 @@ class SyncEngine {
       // the queued operation is idempotent and simply finishes the commit.
       // The delivery is reported as a failure so the caller does not count it
       // as uploaded and the queued operation is the single source of truth.
-      await _enqueueDeliveredUpload(
-        table,
-        row,
-        remoteId: remoteId,
-        payload: payload,
-      );
+      try {
+        await _enqueueDeliveredUpload(
+          table,
+          row,
+          remoteId: remoteId,
+          payload: payload,
+        );
+      } on Object {
+        // Not even the acknowledgement could be stored (the queue is
+        // unwritable while the app is closing or the disk is full). The
+        // server still holds [payload] while the mapping stayed dirty, so the
+        // next pass that can write probes the remote row (insert) or updates
+        // it idempotently and settles it. Nothing is lost.
+        throw SyncError(
+          'Upload for $table/$localId was delivered remotely but neither the '
+          'local commit nor its queue entry could be written.',
+          code: SyncErrorCode.localCommit,
+          tableName: table,
+        );
+      }
       throw SyncError(
         'Upload for $table/$localId was delivered remotely but could not be '
         'recorded locally; queued to finish the local commit.',
@@ -1729,13 +2207,15 @@ class SyncEngine {
     String table, {
     required String localId,
     required String remoteId,
-    required DateTime? uploadedUpdatedAt,
     required Map<String, dynamic> payload,
     int uploadedRevision = 0,
   }) async {
-    final now = DateTime.now();
+    final now = _now();
     final mapping = await localDb.getSyncRecord(table, localId);
-    final uploadedAt = uploadedUpdatedAt ?? now;
+    // Instant the upload was sent (device clock). Everything this client
+    // wrote locally before [uploadedAt] was already part of [payload]; any
+    // local write stamped after it happened while the request was in flight.
+    final uploadSentAt = _parseDateTime(payload['updated_at']) ?? now;
     final row = await localDb.getById(table, localId, includeDeleted: true);
     final rowUpdatedAt = _parseDateTime(row?['updated_at']);
     final localDeleted =
@@ -1749,16 +2229,17 @@ class SyncEngine {
     final editedWhileInFlight =
         localDeleted ||
         revisionMoved ||
-        (rowUpdatedAt != null && rowUpdatedAt.isAfter(uploadedAt));
+        (rowUpdatedAt != null && rowUpdatedAt.isAfter(uploadSentAt));
     // Remember exactly what was sent so the echo the next pull reads back is
     // recognised as this upload, not as a concurrent remote write (see
     // [_isEchoOfOwnUpload]).
     _uploadedPayloads[_conflictKey(table, localId)] = payload;
+    _uploadedRevisions[_conflictKey(table, localId)] = uploadedRevision;
 
-    // The server holds [payload] either way, and [uploadedAt] (its
-    // `updated_at`) is the watermark that recognises the echo of this upload.
-    // Record it in both branches so a restart between the upload and the next
-    // pull still identifies the echo.
+    // The server holds [payload] either way, and the watermark records the
+    // device-clock instant this upload was sent: enough to recognise its echo
+    // after a restart and to tell a later remote write from an older one. It
+    // is recorded in both branches.
     if (editedWhileInFlight) {
       // Keep the dirty flag: the local row is newer than what we uploaded.
       await localDb.saveSyncRecord(
@@ -1766,13 +2247,17 @@ class SyncEngine {
                 SyncRecord(
                   tableName: table,
                   localId: localId,
-                  localUpdatedAt: uploadedAt,
+                  localUpdatedAt: now,
                   createdAt: now,
                 ))
             .copyWith(
               remoteId: remoteId,
-              uploadedAt: uploadedAt,
-              remoteUpdatedAt: mapping?.remoteUpdatedAt ?? now,
+              uploadedAt: now,
+              // The upload reached the server after anything it had seen
+              // before: the applied version moves to the upload instant so
+              // an older remote write still travelling is not applied, while
+              // the echo (and any later write) is.
+              remoteUpdatedAt: now,
             ),
       );
       return;
@@ -1782,16 +2267,16 @@ class SyncEngine {
               SyncRecord(
                 tableName: table,
                 localId: localId,
-                localUpdatedAt: uploadedAt,
+                localUpdatedAt: now,
                 createdAt: now,
               ))
           .copyWith(
             remoteId: remoteId,
-            localUpdatedAt: uploadedAt,
+            localUpdatedAt: now,
             remoteUpdatedAt: now,
             isDirty: false,
             isDeleted: false,
-            uploadedAt: uploadedAt,
+            uploadedAt: now,
           ),
     );
   }
@@ -1830,8 +2315,18 @@ class SyncEngine {
       idempotencyKey: mapping?.remoteId ?? localId,
     );
     await queue.enqueue(operation);
+    // The failure is recorded on the mapping. Persisting it is best effort:
+    // the durable queue entry already carries `lastError`, and a mapping
+    // write failing here (storage full, database closed) must not hide the
+    // queued operation or turn the pass into an unhandled error.
     if (mapping != null) {
-      await localDb.saveSyncRecord(mapping.copyWith(lastError: error.message));
+      try {
+        await localDb.saveSyncRecord(
+          mapping.copyWith(lastError: error.message),
+        );
+      } on Object {
+        // Ignore: the error is already visible through the queue and events.
+      }
     }
     _emit(
       SyncEvent(
@@ -2196,14 +2691,15 @@ class SyncEngine {
 
   DateTime? _parseDateTime(Object? value) {
     if (value == null) return null;
-    if (value is DateTime) return value;
+    if (value is DateTime) return value.toUtc();
     if (value is num) {
-      return DateTime.fromMillisecondsSinceEpoch(value.toInt());
+      return DateTime.fromMillisecondsSinceEpoch(value.toInt(), isUtc: true);
     }
     final text = value.toString();
-    return int.tryParse(text) != null
-        ? DateTime.fromMillisecondsSinceEpoch(int.parse(text))
-        : DateTime.tryParse(text);
+    final ms = int.tryParse(text);
+    return ms != null
+        ? DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true)
+        : DateTime.tryParse(text)?.toUtc();
   }
 
   /// Timestamp that places [row] in the pull order.

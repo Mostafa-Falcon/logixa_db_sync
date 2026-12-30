@@ -49,6 +49,20 @@ class _SkewedClockRemote extends FakeRemoteDatabase {
     tables[tableName]![id]!['updated_at'] = _serverNowMs();
     return id;
   }
+
+  @override
+  Future<Map<String, dynamic>?> getById(
+    String tableName,
+    String remoteId, {
+    List<String>? columns,
+  }) async {
+    final row = await super.getById(tableName, remoteId);
+    if (row == null || columns == null) return row;
+    return {
+      for (final entry in row.entries)
+        if (columns.contains(entry.key)) entry.key: entry.value,
+    };
+  }
 }
 
 Future<(SyncEngine, MemoryLocalDatabase, _SkewedClockRemote)> _setup() async {
@@ -109,17 +123,41 @@ void main() {
       });
       await engine.syncAll();
 
-      // Local edit while the server clock is 5 minutes ahead: the next pull
-      // reads back an echo whose `updated_at` is later than the local edit.
+      // "base" was uploaded: the persisted watermark records the device clock
+      // instant of that upload, while the server stamped its copy 5 minutes
+      // ahead.
+      final uploaded = await local.getSyncRecord('tasks', 'e2');
+      expect(uploaded!.uploadedAt, isNotNull);
+      expect(
+        remote.tables['tasks']!['e2']!['updated_at'],
+        greaterThan(uploaded.uploadedAt!.millisecondsSinceEpoch),
+      );
+
+      // Local edit right after the upload. The echo read back later carries
+      // the server clock (5 minutes ahead), so the local row looks "older"
+      // than the server copy by timestamp; the persisted upload watermark and
+      // the payload comparison keep the local edit.
       await local.update('tasks', 'e2', const {'title': 'edited locally'});
       final mapping = await local.getSyncRecord('tasks', 'e2');
       expect(mapping!.uploadedAt, isNotNull);
-      expect(mapping.localUpdatedAt.isBefore(DateTime.now()), isTrue);
+      final localRow = await _localRow(local, 'e2');
+      // The local edit is stamped after the upload was sent (the edit may
+      // land in the same millisecond, which is why the engine compares the
+      // monotonic local revision and not just the timestamp).
+      expect(
+        (localRow!['updated_at'] as int) >=
+            mapping.uploadedAt!.millisecondsSinceEpoch,
+        isTrue,
+      );
 
+      // Next pull reads back the echo of "base" stamped 5 minutes ahead by
+      // the server. The payload no longer matches what was uploaded (the
+      // title changed), so it is resolved as a conflict: the local edit wins
+      // and is pushed. A skewed server clock never turns the edit into a loss.
       await engine.syncAll();
       expect((await _localRow(local, 'e2'))!['title'], 'edited locally');
       expect(remote.tables['tasks']!['e2']!['title'], 'edited locally');
-      // The mapping is clean after the echo is consumed: no loop.
+      // The mapping is clean after the push: no loop.
       final after = await local.getSyncRecord('tasks', 'e2');
       expect(after!.isDirty, isFalse);
     });
@@ -177,6 +215,126 @@ void main() {
 
       await engine.syncAll();
       expect(remote.tables['tasks']!['e4']!['title'], 'client');
+    });
+
+    group('Partial projection echo guard', () {
+      Future<(SyncEngine, MemoryLocalDatabase, _SkewedClockRemote, SyncConfig)>
+      setup({List<String>? columns}) async {
+        final local = MemoryLocalDatabase();
+        await local.open();
+        await local.createTable('tasks', const ['title TEXT', 'done INTEGER']);
+        final remote = _SkewedClockRemote(aheadBy: const Duration(minutes: 5));
+        final config = SyncConfig(
+          tables: const {'tasks'},
+          tableConfigs: {'tasks': TableSyncConfig(columns: columns)},
+        );
+        final engine = SyncEngine(
+          config: config,
+          localDb: local,
+          remoteDb: remote,
+          changeTracker: ChangeTracker(local),
+          conflictResolver: DefaultConflictResolver(
+            defaultStrategy: config.defaultConflictResolution,
+          ),
+          queue: SyncQueue(local),
+        );
+        await engine.initialize();
+        return (engine, local, remote, config);
+      }
+
+      test(
+        'projection payload missing an uploaded column is not treated as echo',
+        () async {
+          final (engine, local, remote, _) = await setup(
+            columns: const ['id', 'updated_at'],
+          );
+          addTearDown(engine.dispose);
+
+          await local.insert('tasks', const {
+            'id': 'p1',
+            'title': 'mine',
+            'done': 0,
+          });
+          await engine.syncAll();
+
+          // Another device wrote `done`; the server then answers the pull
+          // with a partial projection (`id`, `done`, `updated_at` only): the
+          // uploaded `title` column is missing from the payload. The engine
+          // must not trust the missing columns as evidence that every
+          // uploaded column still matches. The write is stamped after our
+          // upload, so it is a genuine remote change and must be applied.
+          remote.putRemote('tasks', {
+            'id': 'p1',
+            'title': 'mine',
+            'done': 1,
+            'updated_at': DateTime.now()
+                .toUtc()
+                .add(const Duration(minutes: 5, seconds: 1))
+                .millisecondsSinceEpoch,
+          });
+          // Deliberately make the incoming row a partial projection by
+          // stripping the non-projection columns from the remote table.
+          remote.tables['tasks']!['p1']!.removeWhere(
+            (key, _) => key != 'id' && key != 'updated_at' && key != 'done',
+          );
+
+          await engine.syncAll();
+          // The partial projection did not prove echo; the genuine update is
+          // applied (done=1) instead of being discarded as our own upload.
+          final localRow = await _localRow(local, 'p1');
+          expect(localRow!['done'], 1);
+        },
+      );
+
+      test(
+        'complete row still recognises the upload echo with skewed clock',
+        () async {
+          final (engine, local, remote, _) = await setup();
+          addTearDown(engine.dispose);
+
+          await local.insert('tasks', const {
+            'id': 'p2',
+            'title': 'mine',
+            'done': 0,
+          });
+          await engine.syncAll();
+
+          // No remote change: the pull reads back the full row stamped by the
+          // skewed server clock.
+          await engine.syncAll();
+          final localRow = await _localRow(local, 'p2');
+          expect(localRow!['title'], 'mine');
+          expect(remote.tables['tasks']!['p2']!['title'], 'mine');
+        },
+      );
+
+      test(
+        'server trigger changing a projected column is not hidden by echo',
+        () async {
+          final (engine, local, remote, _) = await setup(
+            columns: const ['id', 'title', 'updated_at'],
+          );
+          addTearDown(engine.dispose);
+
+          await local.insert('tasks', const {
+            'id': 'p3',
+            'title': 'mine',
+            'done': 0,
+          });
+          await engine.syncAll();
+
+          // A server-side trigger updates `done` after our upload; the row we
+          // read back has the trigger value instead of the uploaded 0.
+          remote.tables['tasks']!['p3']!['done'] = 1;
+          remote.tables['tasks']!['p3']!['updated_at'] = DateTime.now()
+              .add(const Duration(minutes: 5))
+              .millisecondsSinceEpoch;
+
+          await engine.syncAll();
+          final localRow = await _localRow(local, 'p3');
+          expect(localRow!['done'], 1);
+        },
+      );
     });
   });
 }
