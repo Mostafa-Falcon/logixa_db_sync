@@ -943,6 +943,54 @@ void main() {
       expect(settled!.isDirty, isFalse);
       expect(remote.tables['tasks']!['qw-2']!['title'], 'v2');
     });
+
+    test('a confirmed echo whose clock ties the local edit still settles the '
+        'mapping clean on the next pass', () async {
+      // Both clocks have millisecond precision: the server stamp of the
+      // update can land in the same millisecond as the local row edit. On
+      // such a tie the pull must recognise the echo of the current revision
+      // (the acknowledged delivery) and clear the dirty mapping instead of
+      // pushing the same payload a second time.
+      final local = _FailQueueWritesLocalDb();
+      await local.open();
+      await _createTasksTable(local);
+      final remote = _TiedStampRemote();
+      final engine = await _engine(local, remote);
+      addTearDown(() async {
+        await engine.dispose();
+        await remote.dispose();
+        await local.close();
+      });
+
+      await local.insert('tasks', const {'id': 'qw-3', 'title': 'Once'});
+      await engine.syncAll();
+      expect(remote.tables['tasks'], hasLength(1));
+
+      await local.update('tasks', 'qw-3', const {'title': 'v2'});
+      // The server re-stamps the update with the local row's own updated_at
+      // value (same millisecond), as a server sharing the device clock does.
+      final editedRow = await local.getById('tasks', 'qw-3');
+      remote.stampUpdateWith = editedRow!['updated_at'] as int;
+      // The update reaches the server, recording the ack fails because the
+      // internal tables are unwritable.
+      local.failSaveOperation = true;
+      final result = await engine.syncAll();
+      expect(result['tasks']!.hasErrors, isTrue);
+      expect(remote.tables['tasks']!['qw-3']!['title'], 'v2');
+      final afterFailure = await local.getSyncRecord('tasks', 'qw-3');
+      expect(afterFailure!.isDirty, isTrue);
+
+      // Storage recovers: the echo is the acknowledgement of the delivered
+      // update, so the mapping is settled without another remote write.
+      local.failSaveOperation = false;
+      final updatesBefore = remote.updateCalls;
+      final recovered = await engine.syncAll();
+      expect(recovered['tasks']!.hasErrors, isFalse);
+      expect(remote.updateCalls, updatesBefore);
+      final settled = await local.getSyncRecord('tasks', 'qw-3');
+      expect(settled!.isDirty, isFalse);
+      expect(remote.tables['tasks']!['qw-3']!['title'], 'v2');
+    });
   });
 
   group('Corrupted cursor and metadata', () {
@@ -1221,5 +1269,32 @@ class _FailQueueWritesLocalDb extends MemoryLocalDatabase {
       throw StateError('Simulated mapping write failure');
     }
     await super.saveSyncRecord(record);
+  }
+}
+
+/// Remote that stamps the next update with a fixed epoch millisecond so a
+/// test can force the server timestamp to tie the local row's `updated_at`
+/// exactly, independent of the host clock resolution.
+class _TiedStampRemote extends FakeRemoteDatabase {
+  int? stampUpdateWith;
+
+  @override
+  Future<int> update(
+    String tableName,
+    String remoteId,
+    Map<String, dynamic> data, {
+    String? idempotencyKey,
+  }) async {
+    final affected = await super.update(
+      tableName,
+      remoteId,
+      data,
+      idempotencyKey: idempotencyKey,
+    );
+    final stamp = stampUpdateWith;
+    if (affected > 0 && stamp != null) {
+      tables[tableName]![remoteId]!['updated_at'] = stamp;
+    }
+    return affected;
   }
 }

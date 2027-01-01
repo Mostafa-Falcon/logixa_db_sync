@@ -407,6 +407,7 @@ class SyncEngine {
           return;
         }
         if (localDirty) {
+          final uploadedRevision = _uploadedRevisionOf(table, mapping);
           final isEcho = _isEchoOfOwnUpload(
             table,
             mapping,
@@ -414,7 +415,7 @@ class SyncEngine {
             // A partial projection never proves the echo.
             projectionComplete: columns == null,
             localRow: localRow,
-            uploadedRevision: _uploadedRevisionOf(table, mapping),
+            uploadedRevision: uploadedRevision,
           );
           // Drop the event only when the echoed upload is the version the
           // local row still holds; a local edit made after the upload stays
@@ -424,7 +425,17 @@ class SyncEngine {
             localRow: localRow,
             remoteRow: row,
           )) {
-            await _markEchoConsumed(mapping, echoChangeTime: changeTime);
+            // The echo is the acknowledgement of the upload this client made
+            // at the mapping's current revision: when the mapping is still
+            // dirty (the remote write succeeded but the local commit failed),
+            // settle it clean instead of leaving the same payload to be
+            // uploaded again.
+            if (uploadedRevision > 0 &&
+                uploadedRevision == mapping.localRevision) {
+              await _settleConfirmedEcho(mapping, echoChangeTime: changeTime);
+            } else {
+              await _markEchoConsumed(mapping, echoChangeTime: changeTime);
+            }
             _rememberRealtimeApplied(table, change.recordId, changeTime);
             return;
           }
@@ -1304,6 +1315,40 @@ class SyncEngine {
         mapping.isDeleted ||
         (localRow != null && localRow['deleted_at'] != null);
     final localDirty = mapping.isDirty || localDeleted;
+
+    // Confirmed echo of the delivery this client made at the mapping's
+    // current revision, for a mapping that is still dirty: the remote write
+    // of an earlier pass succeeded but the local acknowledgement never landed
+    // (storage was unwritable). This decision is made on the monotonic
+    // revision, not on the clock: the pulled row is the server's
+    // acknowledgement of the upload, possibly re-stamped at millisecond
+    // precision (floored), while the mapping's applied version carries
+    // microsecond precision. Comparing those stamps would drop the
+    // acknowledgement whenever both fall in the same millisecond, leaving the
+    // mapping dirty and the same payload uploaded again on the next pass.
+    // Settle it clean first, then compare change times for everything else.
+    // A clean mapping keeps its watermark: the echo of an already-settled
+    // upload is a no-op (see below).
+    if (localDirty && !remoteDeleted) {
+      final echoUploadedRevision = _uploadedRevisionOf(table, mapping);
+      final echoConfirmed =
+          echoUploadedRevision > 0 &&
+          echoUploadedRevision == mapping.localRevision &&
+          _isEchoOfOwnUpload(
+            table,
+            mapping,
+            row,
+            // A partial projection never proves the echo.
+            projectionComplete: tableConfig.columns == null,
+            localRow: localRow,
+            uploadedRevision: echoUploadedRevision,
+          );
+      if (echoConfirmed) {
+        await _settleConfirmedEcho(mapping, echoChangeTime: remoteUpdatedAt);
+        return;
+      }
+    }
+
     if (!remoteUpdatedAt.isAfter(mapping.localUpdatedAt) && !remoteDeleted) {
       return;
     }
@@ -1445,6 +1490,19 @@ class SyncEngine {
       // local row still holds it: nothing to apply. Record the echo's own
       // change time as the applied version, so a later remote write is still
       // seen as newer and a repeated pull of the same echo is a no-op.
+      final echoConfirmed =
+          uploadedRevision > 0 && uploadedRevision == mapping.localRevision;
+      if (echoConfirmed) {
+        // The server row is the acknowledgement of the delivery this client
+        // made at the current local revision. When the mapping is still
+        // dirty (the remote write succeeded but saving the clean mapping
+        // failed), that acknowledgement settles it: clear the dirty flag so
+        // the next push does not upload the same payload again. Timestamps
+        // can tie (both sides share millisecond precision), so the decision
+        // is made on the revision, not on the clock.
+        await _settleConfirmedEcho(mapping, echoChangeTime: remoteUpdatedAt);
+        return;
+      }
       await _markEchoConsumed(mapping, echoChangeTime: remoteUpdatedAt);
     }
 
@@ -1631,13 +1689,42 @@ class SyncEngine {
           // watermark so the next push re-sends the edit. Clearing both here
           // would silently drop an edit that the server has not durably
           // confirmed.
+          //
+          // The persisted watermark can lag behind this process's own uploads:
+          // when the remote write succeeded but saving the clean mapping
+          // failed (storage closed/full), the mapping on disk still carries
+          // the previous upload's revision while the server already holds the
+          // revision this process just delivered. The live upload knowledge
+          // of this process answers which revision the server holds: a row
+          // whose current revision equals the live uploaded revision, with
+          // the server row matching that payload, is a confirmed delivery and
+          // must be cleared instead of being pushed a second time. A restart
+          // clears the in-memory maps, so the persisted watermark keeps
+          // protecting the across-restart case.
+          final liveUploadedRevision = _uploadedRevisionOf(
+            table,
+            resolvedMapping,
+          );
+          final uploadedSnapshot = _uploadedPayloads[key];
+          final liveUploadConfirmed =
+              uploadedSnapshot != null &&
+              liveUploadedRevision > 0 &&
+              liveUploadedRevision == resolvedMapping.localRevision &&
+              _samePayload(uploadedSnapshot, conflict.remoteData);
           final uploadedRevision = resolvedMapping.uploadedRevision;
           final localRevision = resolvedMapping.localRevision;
           final unconfirmedLocalEdit =
+              !liveUploadConfirmed &&
               resolvedMapping.uploadedAt != null &&
               uploadedRevision > 0 &&
               localRevision > uploadedRevision;
           _uploadedPayloads.remove(key);
+          if (!unconfirmedLocalEdit) {
+            // The row is settled: the in-memory upload revision no longer
+            // describes a live upload and the persisted watermark is cleared
+            // with the clean mapping, so both sources agree.
+            _uploadedRevisions.remove(key);
+          }
           _clearedUploadedRevisions.add(key);
           await localDb.saveSyncRecord(
             unconfirmedLocalEdit
@@ -2038,6 +2125,56 @@ class SyncEngine {
     );
   }
 
+  /// Settles the mapping of a row whose delivery is confirmed by the server.
+  ///
+  /// Called when the pulled row is the echo of the upload this client made
+  /// at the mapping's current [SyncRecord.localRevision] (the local row was
+  /// not edited again since). The remote write already reached the server:
+  /// the mapping is marked clean, the applied version moves to the echo's
+  /// change time and the watermark is cleared, so the next push has nothing
+  /// left to send and later remote writes are applied normally.
+  Future<void> _settleConfirmedEcho(
+    SyncRecord mapping, {
+    required DateTime? echoChangeTime,
+  }) async {
+    final key = _conflictKey(mapping.tableName, mapping.localId);
+    _uploadedPayloads.remove(key);
+    _uploadedRevisions.remove(key);
+    _clearedUploadedRevisions.add(key);
+    await localDb.saveSyncRecord(
+      mapping
+          .copyWith(
+            localUpdatedAt: echoChangeTime ?? _now(),
+            isDirty: false,
+            isDeleted: false,
+          )
+          .clearUploadedAt(),
+    );
+  }
+
+  /// Settles the mapping of a row the server already holds as delivered.
+  ///
+  /// Called from the push path when the remote write of an earlier pass
+  /// succeeded but its local acknowledgement never landed (the mapping is
+  /// still dirty). Unlike [_settleConfirmedEcho] this keeps the upload
+  /// watermark: the payload on the server is the one this client delivered at
+  /// the mapping's current revision, so the echo the next pull may still
+  /// list is still recognised as this upload's echo and later remote writes
+  /// are compared against the same watermark.
+  Future<void> _settleDeliveredRow(
+    String table,
+    String localId,
+    SyncRecord mapping,
+  ) async {
+    final key = _conflictKey(table, localId);
+    _uploadedPayloads.remove(key);
+    _uploadedRevisions.remove(key);
+    _clearedUploadedRevisions.add(key);
+    await localDb.saveSyncRecord(
+      mapping.copyWith(isDirty: false, isDeleted: false),
+    );
+  }
+
   /// True when [remoteRow] carries the same payload as [expected]: every
   /// payload column matches and the remote row has no extra payload column.
   ///
@@ -2246,6 +2383,67 @@ class SyncEngine {
     return value is int ? value : null;
   }
 
+  /// True when the server already holds the exact payload this client
+  /// delivered for the mapping's current revision, so pushing the row again
+  /// would only repeat a delivery the server has acknowledged.
+  ///
+  /// The acknowledgement can be missed even though the remote write
+  /// succeeded: the local commit (or its queued entry) failed while storage
+  /// was unwritable, and the echo the next pull would read back sits at the
+  /// same keyset position as the pull cursor — a timestamp floored to
+  /// milliseconds can tie the cursor's change time, and the row's own id is
+  /// the tie-break, so the ordered pull never lists it again. Without this
+  /// probe the mapping stays dirty forever and every pass uploads the same
+  /// payload again.
+  ///
+  /// Only rows delivered by this process are probed: the persisted watermark
+  /// alone cannot tell a confirmed delivery from an unconfirmed edit whose
+  /// payload happens to match nothing on the server (a restart clears the
+  /// in-memory upload records, and the normal push path is what protects
+  /// those).
+  Future<bool> _serverHoldsConfirmedDelivery(
+    String table,
+    String localId,
+    Map<String, dynamic> row,
+    SyncRecord mapping,
+  ) async {
+    final key = _conflictKey(table, localId);
+    final uploadedSnapshot = _uploadedPayloads[key];
+    if (uploadedSnapshot == null) return false;
+    final uploadedRevision = _uploadedRevisionOf(table, mapping);
+    if (uploadedRevision <= 0 || uploadedRevision != mapping.localRevision) {
+      return false;
+    }
+    final remoteId = mapping.remoteId;
+    if (remoteId == null) return false;
+    final deleted = row['_is_deleted'] == true || row['deleted_at'] != null;
+    // A deletion is settled by the remote delete itself, not by comparing
+    // payloads: the server row is gone (or marked deleted) on success.
+    if (deleted) return false;
+    final columns = config.configFor(table).columns;
+    final Map<String, dynamic>? remoteRow;
+    try {
+      remoteRow = await _withTimeout(
+        remoteDb.getById(table, remoteId, columns: columns),
+        table,
+      );
+    } on Object {
+      // A probe failure is not fatal: fall back to the normal push, which
+      // reports the connectivity error with its own retry policy.
+      return false;
+    }
+    if (remoteRow == null) return false;
+    // A projection cannot prove the echo: it lacks the uploaded columns.
+    if (columns != null) return false;
+    if (remoteRow['deleted_at'] != null || remoteRow['_is_deleted'] == true) {
+      return false;
+    }
+    if (!_samePayload(uploadedSnapshot, remoteRow)) return false;
+    // The local row must still hold what was uploaded: a later local edit
+    // bumps the revision, which the check above already rejected.
+    return true;
+  }
+
   /// Builds the row that is sent to the remote database for [row].
   ///
   /// Engine-internal markers (`_`-prefixed, such as `_is_deleted`) are always
@@ -2288,6 +2486,17 @@ class SyncEngine {
     // afterwards to detect an edit that landed while the request was in
     // flight (see _markUploadedRowClean).
     final revisionBefore = _rowRevision(row) ?? mapping?.localRevision ?? 0;
+
+    // The server already holds this delivery: the remote write of an earlier
+    // pass succeeded, but its local acknowledgement never landed (storage
+    // was unwritable) and the echo is unreachable by the ordered pull. Settle
+    // the mapping instead of uploading the same payload again.
+    if (!isDeleted &&
+        mapping != null &&
+        await _serverHoldsConfirmedDelivery(table, localId, row, mapping)) {
+      await _settleDeliveredRow(table, localId, mapping);
+      return;
+    }
 
     if (isDeleted) {
       final remoteId = mapping?.remoteId;
