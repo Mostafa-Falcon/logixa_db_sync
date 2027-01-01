@@ -1,5 +1,26 @@
 # Changelog
 
+## 3.6.2
+
+- **A delivered write is no longer uploaded twice when the clock ties.** Upload
+  timestamps are stored at microsecond precision while the remote `updated_at`
+  column is millisecond-floored. When the device clock and the remote clock
+  landed in the same millisecond as the local edit, the pull-side echo check
+  compared the floored remote stamp against the finer local stamp, decided the
+  remote row was not newer, and returned before the echo could be recognised.
+  The mapping stayed dirty and the next push sent the same update again. The
+  pull path now settles a confirmed echo before the timestamp comparison (and
+  only for a dirty mapping, so a clean mapping keeps its `uploadedAt`
+  watermark), the conflict path treats a live upload of the current revision
+  as already confirmed, and the push path re-checks the server for the
+  confirmed payload when the keyset cursor has already moved past the row's
+  own change time. The confirmation keeps `uploadedAt` / `uploadedRevision`
+  instead of clearing them.
+- **Tests.** `test/recovery_concurrency_test.dart` adds a regression that forces
+  the remote clock to tie the local edit, fails the queue write on the
+  committed path, and asserts the delivered row is settled clean with no
+  second remote update on the following pass.
+
 ## 3.6.1
 
 - **Upload echo detection: a server clock can no longer discard a local

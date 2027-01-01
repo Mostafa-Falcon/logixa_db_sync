@@ -50,7 +50,7 @@ Changes.
 
 ```yaml
 dependencies:
-  logixa_db_sync: ^3.6.1
+  logixa_db_sync: ^3.6.2
   supabase_flutter: ^2.0.0
 ```
 
@@ -505,7 +505,7 @@ Publishing is done by the repository's GitHub Actions workflow
 It runs on a semver tag:
 
 ```bash
-git tag v3.6.1 && git push origin v3.6.1
+git tag v3.6.2 && git push origin v3.6.2
 ```
 
 or manually from the Actions tab (`workflow_dispatch`, choose the ref). The
