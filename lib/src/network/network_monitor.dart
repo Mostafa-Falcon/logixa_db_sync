@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart';
 
 /// Connectivity state observed by [NetworkMonitor].
 enum NetworkStatus {
@@ -146,19 +147,32 @@ class NetworkMonitor {
     }
     await _updateStatus(initial);
 
-    try {
-      _subscription =
-          (connectivityStream ?? _connectivity.onConnectivityChanged).listen(
-            _updateStatus,
-            onError: (Object error, StackTrace stackTrace) {
-              // أخطاء بث التوصيل تُلتقط هنا بدل أن تُعرض كأخطاء غير معالجة
-              // في مكتبة الخدمات (services library) الخاصة بـ Flutter.
-              _recordConnectivityError(error);
-            },
-            cancelOnError: false,
-          );
-    } on Object catch (error) {
-      _recordConnectivityError(error);
+    final skipNativeStreamOnWindows =
+        connectivityStream == null &&
+        !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.windows;
+
+    if (skipNativeStreamOnWindows) {
+      // `connectivity_plus`'s Windows EventChannel (`NetworkManager::StartListen`)
+      // logs an unhandled PlatformException(-2147024809) inside the Flutter
+      // services layer on many Windows setups; fall back cleanly to probe-only.
+      _probeOnly = true;
+      _ensureProbeTimer();
+    } else {
+      try {
+        _subscription =
+            (connectivityStream ?? _connectivity.onConnectivityChanged).listen(
+              _updateStatus,
+              onError: (Object error, StackTrace stackTrace) {
+                // أخطاء بث التوصيل تُلتقط هنا بدل أن تُعرض كأخطاء غير معالجة
+                // في مكتبة الخدمات (services library) الخاصة بـ Flutter.
+                _recordConnectivityError(error);
+              },
+              cancelOnError: false,
+            );
+      } on Object catch (error) {
+        _recordConnectivityError(error);
+      }
     }
 
     // بعد فشل مصدر التوصيل الأصلي لا يوجد حدث يوقظنا عند عودة الإنترنت،
