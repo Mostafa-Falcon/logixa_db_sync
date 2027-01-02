@@ -20,6 +20,14 @@
   the remote clock to tie the local edit, fails the queue write on the
   committed path, and asserts the delivered row is settled clean with no
   second remote update on the following pass.
+- **Release workflow authenticates through OIDC again.** `subosito/flutter-action`
+  installs the Flutter SDK but does not exchange the GitHub OIDC token for a
+  pub.dev credential, so `dart pub publish` fell back to the interactive
+  browser login and waited for hours. The publish job now runs
+  `dart-lang/setup-dart@v1` first, which requests the ID token with the
+  `https://pub.dev` audience, exports `PUB_TOKEN`, and registers it with the
+  pub client. The job also has a 20-minute timeout so a credential problem
+  fails fast instead of hanging.
 
 ## 3.6.1
 
